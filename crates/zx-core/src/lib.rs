@@ -19,12 +19,13 @@ pub use codec::{
 };
 pub use composer::{compose_blueprints, ComposeItem, ComposeOptions, ComposeResult};
 pub use palette::{
-    blend_rgb_over, builtin_artisan_recipes, clamp_sticker, eval_shape_sdf,
-    find_nearest_palette_idx, find_optimal_solid_bg, paster_id_to_index, paster_id_to_rgb,
-    shape_id_to_index, shape_verts, sticker_bounds_valid, sticker_outside, ArtisanRecipe,
-    BlueprintProject, ColorSlot, PaletteEntry, PaletteRegistry, SemanticGroup, SemanticLayerMeta,
-    Sticker, CANVAS_H, CANVAS_W, MAX_LAYERS, MIN_SIZE, PALETTE_IDS, PALETTE_NAMES, PALETTE_RGB,
-    SHAPE_IDS, SHAPE_NAMES,
+    blend_rgb_over, build_concentric_offset_stickers, build_die_cut_border_stickers,
+    builtin_artisan_recipes, clamp_sticker, eval_shape_sdf, find_nearest_palette_idx,
+    find_optimal_solid_bg, paster_id_to_index, paster_id_to_rgb, shape_id_to_index, shape_verts,
+    sticker_bounds_valid, sticker_outside, ArtisanRecipe, BlueprintProject, ColorSlot,
+    DieCutBorderKind, PaletteEntry, PaletteRegistry, SemanticGroup, SemanticLayerMeta, Sticker,
+    CANVAS_H, CANVAS_W, MAX_LAYERS, MIN_SIZE, PALETTE_IDS, PALETTE_NAMES, PALETTE_RGB, SHAPE_IDS,
+    SHAPE_NAMES,
 };
 pub use purifier::{
     apply_color_slot_remap, probe_unknown_paster_ids, purify_stickers, remap_paster_id,

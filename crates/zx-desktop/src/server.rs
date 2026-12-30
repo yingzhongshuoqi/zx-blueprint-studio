@@ -24,19 +24,21 @@ use tokio_stream::StreamExt;
 use uuid::Uuid;
 
 use zx_ai::{
-    load_user_config, probe_directml_status, save_user_config, MirrorChoice, ModelHub, ModelId,
-    ModelTier, VlmConfig, VlmPlannerClient, VlmProviderPreset,
+    builtin_stylize_prompts, compose_prompt, load_user_config, probe_directml_status,
+    save_user_config, stylize_image_via_api, zx_official_palette_constraint_text, Img2ImgConfig,
+    Img2ImgProvider, MirrorChoice, ModelHub, ModelId, ModelTier, VlmConfig, VlmPlannerClient,
+    VlmProviderPreset,
 };
 use zx_core::{
     apply_color_slot_remap, audit_blueprint, clamp_sticker, composite_on_color, compose_blueprints,
     decode_v1, discover_game_blueprint_dirs, encode_v1, encode_v1_to_file, export_timelapse_gif,
     list_templates, purify_stickers, render_focus_compare_4x, render_rgba, AuditItem, AuditReport,
-    AuditStatus, BlueprintProject, ColorSlot, ComposeItem, ComposeOptions, PurifyOptions,
-    SemanticGroup, SemanticLayerMeta, Sticker, TemplateConfig, TemplateKind, TimelapseBg,
-    CANVAS_H, CANVAS_W, MAX_LAYERS,
+    AuditStatus, BlueprintProject, ColorSlot, ComposeItem, ComposeOptions, DieCutBorderKind,
+    PurifyOptions, SemanticGroup, SemanticLayerMeta, Sticker, TemplateConfig, TemplateKind,
+    TimelapseBg, CANVAS_H, CANVAS_W, MAX_LAYERS,
 };
 use zx_solver::{ArtisanEngine, QualityPreset, SolveOptions};
-use zx_vision::{BgMode, ComposeConfig, DraftOptions, LayoutMode, LineartStyle};
+use zx_vision::{BgMode, ComposeConfig, DraftOptions, LayoutMode, LineartStyle, SolverMode};
 
 #[derive(RustEmbed)]
 #[folder = "../../ui"]
@@ -135,6 +137,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // VLM Artisan Planner
         .route("/api/vlm/config", get(api_vlm_get_config).post(api_vlm_save_config))
         .route("/api/vlm/plan", post(api_vlm_plan))
+        // Flat Vector Stylize Assistant (Doubao Prompts + Direct Img2Img API)
+        .route("/api/stylize/prompts", get(api_stylize_prompts))
+        .route(
+            "/api/stylize/config",
+            get(api_stylize_get_config).post(api_stylize_save_config),
+        )
+        .route("/api/stylize/run", post(api_stylize_run))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(state)
 }
@@ -238,6 +247,21 @@ fn parse_preset(s: &str) -> QualityPreset {
     }
 }
 
+fn parse_solver_mode(s: &str) -> SolverMode {
+    match s {
+        "carve" | "fine_carve" => SolverMode::FineCarve,
+        _ => SolverMode::SmoothVector,
+    }
+}
+
+fn parse_die_cut(s: &str) -> DieCutBorderKind {
+    match s {
+        "white" => DieCutBorderKind::White,
+        "double" | "double_accent_white" => DieCutBorderKind::DoubleAccentWhite,
+        _ => DieCutBorderKind::None,
+    }
+}
+
 fn parse_color_slot(s: &str) -> ColorSlot {
     match s {
         "hair_base" => ColorSlot::HairBase,
@@ -258,6 +282,7 @@ fn parse_color_slot(s: &str) -> ColorSlot {
 fn build_draft_options(
     hub: &ModelHub,
     template: TemplateKind,
+    solver_mode: SolverMode,
     lineart: LineartStyle,
     skin_glaze_alpha: i32,
     soft_gradient: bool,
@@ -286,6 +311,7 @@ fn build_draft_options(
     DraftOptions {
         compose,
         lineart_style: lineart,
+        solver_mode,
         skin_pink_alpha: skin_glaze_alpha.clamp(0, 45),
         soft_gradient,
         template_kind: template,
@@ -422,6 +448,8 @@ struct DraftReq {
     #[serde(default)]
     template: String,
     #[serde(default)]
+    solver_mode: String,
+    #[serde(default)]
     lineart_mode: String,
     #[serde(default = "default_glaze")]
     skin_glaze_alpha: i32,
@@ -430,6 +458,9 @@ struct DraftReq {
 }
 fn default_glaze() -> i32 {
     28
+}
+fn default_outline_w() -> f32 {
+    3.5
 }
 
 async fn api_draft(
@@ -442,6 +473,7 @@ async fn api_draft(
     let draft_opts = build_draft_options(
         &state.model_hub,
         parse_template_kind(&req.template),
+        parse_solver_mode(&req.solver_mode),
         parse_lineart_style(&req.lineart_mode),
         req.skin_glaze_alpha,
         req.soft_gradient,
@@ -479,6 +511,14 @@ struct GenerateReq {
     #[serde(default = "default_preset")]
     preset: String,
     #[serde(default)]
+    solver_mode: String,
+    #[serde(default)]
+    die_cut_border: String,
+    #[serde(default)]
+    die_cut_accent_paster_id: Option<i32>,
+    #[serde(default = "default_outline_w")]
+    outline_width: f32,
+    #[serde(default)]
     lineart_mode: String,
     #[serde(default = "default_glaze")]
     skin_glaze_alpha: i32,
@@ -507,10 +547,13 @@ async fn api_generate(
     let tpl_kind = parse_template_kind(&req.template);
     let lineart = parse_lineart_style(&req.lineart_mode);
     let preset = parse_preset(&req.preset);
+    let solver_mode = parse_solver_mode(&req.solver_mode);
+    let die_cut_border = parse_die_cut(&req.die_cut_border);
     let is_canvas = rgba.dimensions() == (CANVAS_W, CANVAS_H);
     let draft_opts = build_draft_options(
         &state.model_hub,
         tpl_kind,
+        solver_mode,
         lineart,
         req.skin_glaze_alpha,
         req.soft_gradient,
@@ -518,6 +561,10 @@ async fn api_generate(
     );
     let solve_opts = SolveOptions {
         preset,
+        solver_mode,
+        die_cut_border,
+        die_cut_accent_paster_id: req.die_cut_accent_paster_id,
+        outline_width: req.outline_width.clamp(0.0, 8.0),
         max_layers: MAX_LAYERS,
         template_kind: tpl_kind,
         template_cfg: TemplateConfig::default(),
@@ -996,6 +1043,7 @@ async fn api_compose(
                 let draft_opts = build_draft_options(
                     &hub,
                     TemplateKind::Transparent,
+                    SolverMode::SmoothVector,
                     LineartStyle::Auto,
                     28,
                     false,
@@ -1287,4 +1335,119 @@ async fn api_vlm_plan(
         .await
         .map_err(|e| err_json(StatusCode::BAD_GATEWAY, anyhow!("VLM 调用失败: {e}")))?;
     Ok(Json(serde_json::to_value(plan).unwrap_or_default()))
+}
+
+// ---------- Flat Vector Stylize Assistant (Doubao Prompts + Img2Img API) ----------
+
+async fn api_stylize_prompts() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "prompts": builtin_stylize_prompts(),
+        "palette_constraint": zx_official_palette_constraint_text(),
+    }))
+}
+
+async fn api_stylize_get_config(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let cfg = load_user_config(&state.config_path);
+    let has_key = !cfg.img2img.api_key.trim().is_empty();
+    let red = cfg.img2img.redacted();
+    let provider_str = match red.provider {
+        Img2ImgProvider::OpenAiImages => "openai_images",
+        Img2ImgProvider::GeminiImage => "gemini_image",
+        Img2ImgProvider::SiliconFlow => "silicon_flow",
+        Img2ImgProvider::DoubaoArk => "doubao_ark",
+        Img2ImgProvider::Custom => "custom",
+    };
+    Json(serde_json::json!({
+        "provider": provider_str,
+        "base_url": red.base_url,
+        "model": red.model,
+        "size": red.size,
+        "strength": red.strength,
+        "has_api_key": has_key,
+    }))
+}
+
+#[derive(Deserialize)]
+struct SaveImg2ImgReq {
+    provider: String,
+    base_url: String,
+    model: String,
+    #[serde(default)]
+    api_key: String,
+    #[serde(default)]
+    size: Option<String>,
+    #[serde(default)]
+    strength: Option<f32>,
+}
+
+async fn api_stylize_save_config(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SaveImg2ImgReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let mut cfg = load_user_config(&state.config_path);
+    let provider = match req.provider.as_str() {
+        "openai_images" | "openai" => Img2ImgProvider::OpenAiImages,
+        "gemini_image" | "gemini" => Img2ImgProvider::GeminiImage,
+        "silicon_flow" | "siliconflow" => Img2ImgProvider::SiliconFlow,
+        "doubao_ark" | "doubao" => Img2ImgProvider::DoubaoArk,
+        _ => Img2ImgProvider::Custom,
+    };
+    let key = if req.api_key.trim().is_empty() {
+        cfg.img2img.api_key.clone()
+    } else {
+        req.api_key.trim().to_string()
+    };
+    cfg.img2img = Img2ImgConfig {
+        enabled: true,
+        provider,
+        base_url: if req.base_url.trim().is_empty() {
+            provider.default_base_url().to_string()
+        } else {
+            req.base_url.trim().to_string()
+        },
+        model: if req.model.trim().is_empty() {
+            provider.default_model().to_string()
+        } else {
+            req.model.trim().to_string()
+        },
+        api_key: key,
+        size: req
+            .size
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| cfg.img2img.size.clone()),
+        strength: req.strength.unwrap_or(cfg.img2img.strength).clamp(0.1, 1.0),
+    };
+    save_user_config(&state.config_path, &cfg)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct StylizeRunReq {
+    image_base64: String,
+    prompt: String,
+    #[serde(default)]
+    include_zx_palette: bool,
+}
+
+async fn api_stylize_run(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<StylizeRunReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let cfg = load_user_config(&state.config_path);
+    let img = decode_data_url_image(&req.image_base64)
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, e))?;
+    let already_has_constraint = req.prompt.contains("官方纯色色卡") || req.prompt.contains("官方 20 色");
+    let final_prompt = compose_prompt(&req.prompt, req.include_zx_palette && !already_has_constraint);
+    let out_img = stylize_image_via_api(&img, &cfg.img2img, &final_prompt)
+        .await
+        .map_err(|e| err_json(StatusCode::BAD_GATEWAY, anyhow!("扁平矢量重绘失败: {e}")))?;
+    let data_url = encode_rgba_png_data_url(&out_img)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "width": out_img.width(),
+        "height": out_img.height(),
+        "image_base64": data_url,
+    })))
 }

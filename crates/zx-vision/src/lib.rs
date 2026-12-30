@@ -7,7 +7,7 @@ pub mod matting;
 
 pub use cel_compiler::{
     compile_cel_draft, compile_cel_draft_with_unify, CelDraft, CelRegion, ColorRecipe,
-    ColorSlotSummary, DraftOptions, LineartStyle,
+    ColorSlotSummary, DraftOptions, LineartStyle, SolverMode,
 };
 pub use depth_planner::{detect_face_features, plan_depth_order, DepthPlan, FaceFeatures, LayerPlan, TriMask};
 pub use face_artisan::{generate_face_vectors, ArtisanSticker, FaceVectorBundle};

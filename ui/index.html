@@ -31,6 +31,7 @@
       </nav>
 
       <div class="topbar-actions">
+        <button type="button" class="btn btn-gold" id="btnStylizeHub" title="豆包/即梦一键复制提示词或 API 扁平矢量重绘">✨ 扁平矢量底图助手</button>
         <button type="button" class="btn btn-jade" id="btnModelHub">模型中心</button>
         <button type="button" class="btn" id="btnVlmDrawer">AI画师策划</button>
         <button type="button" class="btn" id="btnGameDir" title="扫描并打开《诛仙世界》游戏蓝图目录">游戏目录</button>
@@ -96,11 +97,41 @@
           <!-- Artisan CelDraft Palette & Lineart -->
           <section>
             <div class="sec-head">
-              <h3>2. 画师赛璐璐转译与调色</h3>
-              <span class="meta">白言言客单逻辑</span>
+              <h3>2. 求解模式 · 描边与调色</h3>
+              <span class="meta">平整光滑 · 零废层</span>
             </div>
             <div class="ctrl-box">
               <div class="row-between">
+                <span style="font-size:11.5px; color:var(--text-2);">求解引擎模式</span>
+                <span style="font-size:10.5px; color:var(--jade-bright);">达标即停不硬凑层</span>
+              </div>
+              <div class="preset-grid" style="grid-template-columns:1fr 1fr;" id="solverModeGroup">
+                <button type="button" class="choice-card active" data-solver="smooth">
+                  <div class="t">光滑矢量叠层</div>
+                  <div class="d">默认推荐 · 极净零废层</div>
+                </button>
+                <button type="button" class="choice-card" data-solver="carve">
+                  <div class="t">精细几何雕刻</div>
+                  <div class="d">复杂折纸 / 厚涂适配</div>
+                </button>
+              </div>
+
+              <div class="row-between" style="margin-top:2px;">
+                <span style="font-size:11.5px; color:var(--text-2);">模切贴纸外描边（卡比 / 山田凉风）</span>
+              </div>
+              <div class="seg-row" id="dieCutGroup">
+                <button type="button" class="seg-btn active" data-diecut="none">无</button>
+                <button type="button" class="seg-btn" data-diecut="white">纯白粗边</button>
+                <button type="button" class="seg-btn" data-diecut="double_accent_white">双层彩白边</button>
+              </div>
+
+              <div class="row-between" style="margin-top:2px;">
+                <span style="font-size:11.5px; color:var(--text-2);">同形统一描边粗细</span>
+                <span style="font-family:var(--font-mono); color:var(--gold-bright); font-size:11.5px;" id="lblOutlineW">3.5 px</span>
+              </div>
+              <input type="range" id="rngOutlineW" min="0" max="6" step="0.5" value="3.5" />
+
+              <div class="row-between" style="margin-top:2px;">
                 <span style="font-size:11.5px; color:var(--text-2);">冷暖线稿策略</span>
               </div>
               <div class="seg-row" id="lineartGroup">
@@ -577,6 +608,102 @@
       </div>
 
       <pre id="vlmResultBox" class="hidden" style="padding:10px; border-radius:8px; background:#070a10; border:1px solid var(--border); font-family:var(--font-mono); font-size:11.5px; color:var(--jade-bright); max-height:200px; overflow:auto; white-space:pre-wrap;"></pre>
+    </div>
+  </div>
+
+  <!-- MODAL 3: Flat Vector Stylize Assistant (Doubao Copy + API Img2Img) -->
+  <div class="modal-mask" id="stylizeModal">
+    <div class="modal-card" style="width:min(860px, 100%);">
+      <div class="row-between">
+        <div>
+          <h2 style="font-family:var(--font-display); font-size:18px; color:var(--gold-bright);">✨ 扁平矢量底图助手（零门槛豆包提示词 + API 直连）</h2>
+          <p style="font-size:12px; color:var(--text-2); margin-top:2px;">
+            先将写实/厚涂/复杂原图转为扁平纯色矢量贴纸底图，再配合「光滑矢量叠层」模式，即可 60~160 层出卡比/小樱级超平整商业蓝图！
+          </p>
+        </div>
+        <button type="button" class="btn" id="btnCloseStylizeModal">关闭</button>
+      </div>
+
+      <div class="seg-row" id="stylizeModalTabs" style="max-width:440px;">
+        <button type="button" class="seg-btn active" data-stab="prompts">免费零门槛 · 豆包/即梦一键复制提示词</button>
+        <button type="button" class="seg-btn" data-stab="api">进阶 · API 一键图生图直连</button>
+      </div>
+
+      <!-- Tab 1: Free Golden Chinese Prompt Templates -->
+      <div id="stylizeTabPrompts" style="display:flex; flex-direction:column; gap:12px;">
+        <div class="step-strip">
+          <div><b style="color:var(--gold-bright);">① 发原图给豆包 / 即梦</b><br/>打开豆包、即梦或 ChatGPT 上传原图</div>
+          <div><b style="color:var(--gold-bright);">② 粘贴黄金提示词</b><br/>点下方一键复制直接发送生成扁平底图</div>
+          <div><b style="color:var(--jade-bright);">③ 拖回本软件出图</b><br/>默认「光滑矢量叠层」秒出极净零废层蓝图</div>
+        </div>
+
+        <div class="row-between" style="padding:8px 12px; border-radius:9px; background:var(--bg-input); border:1px solid var(--border);">
+          <div>
+            <b style="font-size:12.5px;">附带《诛仙世界》官方 20 色色卡约束</b>
+            <div style="font-size:11px; color:var(--text-3);">开启后自动追加纯色色卡限制，让重绘图的配色与游戏贴纸 100% 精准咬合</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="chkStylizePalette" checked />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+
+        <div class="prompt-card-grid" id="stylizePromptCards"></div>
+      </div>
+
+      <!-- Tab 2: Direct API Img2Img -->
+      <div id="stylizeTabApi" class="hidden" style="display:flex; flex-direction:column; gap:12px;">
+        <div class="ctrl-box">
+          <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
+            <div>
+              <span style="font-size:11px; color:var(--text-2);">图像生成服务商</span>
+              <select id="img2imgProvider" class="field-select">
+                <option value="openai_images">OpenAI Images (/v1/images/edits)</option>
+                <option value="gemini_image">Google Gemini Image</option>
+                <option value="silicon_flow">硅基流动 SiliconFlow</option>
+                <option value="doubao_ark">豆包方舟 Doubao Ark</option>
+                <option value="custom">自定义兼容端点</option>
+              </select>
+            </div>
+            <div>
+              <span style="font-size:11px; color:var(--text-2);">选用黄金提示词模板</span>
+              <select id="img2imgPromptSel" class="field-select"></select>
+            </div>
+            <div>
+              <span style="font-size:11px; color:var(--text-2);">API Base URL</span>
+              <input type="text" id="img2imgBaseUrl" class="field-input" placeholder="https://api.openai.com/v1" />
+            </div>
+            <div>
+              <span style="font-size:11px; color:var(--text-2);">模型名称 Model</span>
+              <input type="text" id="img2imgModel" class="field-input" placeholder="gpt-image-1 / gemini-2.5-flash-image" />
+            </div>
+          </div>
+          <span style="font-size:11px; color:var(--text-2);">API Key（仅存本机 user_config.json，绝不入库）</span>
+          <input type="password" id="img2imgApiKey" class="field-input" placeholder="sk-..." />
+
+          <span style="font-size:11px; color:var(--text-2);">重绘提示词（可微调）</span>
+          <textarea id="img2imgCustomPrompt" class="field-input" rows="3" style="resize:vertical; font-family:var(--font-sans);"></textarea>
+        </div>
+
+        <div class="row-between">
+          <button type="button" class="btn" id="btnSaveImg2Img">保存 API 配置</button>
+          <button type="button" class="btn btn-gold" id="btnRunImg2Img">✨ 将当前原图重绘为扁平矢量底图</button>
+        </div>
+
+        <div id="img2imgCompareWrap" class="hidden" style="display:flex; flex-direction:column; gap:10px;">
+          <div class="compare-pair">
+            <div class="compare-box">
+              <div style="font-size:11px; color:var(--text-2); margin-bottom:6px;">原图</div>
+              <img id="img2imgOrigPreview" alt="原图" />
+            </div>
+            <div class="compare-box" style="border-color:var(--border-gold);">
+              <div style="font-size:11px; color:var(--gold-bright); margin-bottom:6px;">扁平矢量重绘图</div>
+              <img id="img2imgOutPreview" alt="重绘图" />
+            </div>
+          </div>
+          <button type="button" class="btn btn-jade btn-block" id="btnApplyStylized">一键应用为当前底图（立即使用光滑矢量叠层）</button>
+        </div>
+      </div>
     </div>
   </div>
 

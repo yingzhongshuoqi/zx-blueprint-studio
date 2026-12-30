@@ -4,8 +4,91 @@ use image::{imageops::FilterType, Rgba, RgbaImage};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use zx_core::palette::{CANVAS_H, CANVAS_W};
+
+/// 搜索本机 `models/` 目录（`ZX_MODELS_DIR`、当前目录、上级目录与可执行文件目录）。
+fn candidate_models_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(env_dir) = std::env::var("ZX_MODELS_DIR") {
+        let p = PathBuf::from(env_dir);
+        if p.is_dir() {
+            dirs.push(p);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for cand in [
+            cwd.join("models"),
+            cwd.parent().map(|p| p.join("models")).unwrap_or_default(),
+            cwd.parent().and_then(|p| p.parent()).map(|p| p.join("models")).unwrap_or_default(),
+        ] {
+            if !cand.as_os_str().is_empty() && cand.is_dir() && !dirs.contains(&cand) {
+                dirs.push(cand);
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(mut cur) = exe.parent() {
+            for _ in 0..4 {
+                let m = cur.join("models");
+                if m.is_dir() && !dirs.contains(&m) {
+                    dirs.push(m);
+                }
+                match cur.parent() {
+                    Some(p) => cur = p,
+                    None => break,
+                }
+            }
+        }
+    }
+    dirs
+}
+
+/// 自动探测本机已下载的高精度 ONNX 抠图模型（优先 BiRefNet > ISNet-Anime > RMBG > U2NetP，自动跳过 0 字节残缺文件）。
+pub fn find_default_matting_model() -> Option<PathBuf> {
+    for dir in candidate_models_dirs() {
+        let hub = zx_ai::model_hub::ModelHub::new(&dir);
+        if let Some(p) = hub.active_matting_model() {
+            if std::fs::metadata(&p).map(|m| m.len() > 100_000).unwrap_or(false) {
+                return Some(p);
+            }
+        }
+        for name in [
+            "birefnet_general.onnx",
+            "birefnet.onnx",
+            "isnet_anime.onnx",
+            "isnet-anime.onnx",
+            "rmbg-1.4.onnx",
+            "rmbg_1_4.onnx",
+            "u2netp_light.onnx",
+        ] {
+            let p = dir.join(name);
+            if std::fs::metadata(&p).map(|m| m.len() > 100_000).unwrap_or(false) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// 自动探测本机已下载的 HRNet 动漫五官定位 ONNX 模型。
+pub fn find_default_landmarks_model() -> Option<PathBuf> {
+    for dir in candidate_models_dirs() {
+        let hub = zx_ai::model_hub::ModelHub::new(&dir);
+        if let Some(p) = hub.active_landmarks_model() {
+            if std::fs::metadata(&p).map(|m| m.len() > 100_000).unwrap_or(false) {
+                return Some(p);
+            }
+        }
+        for name in ["hrnet_anime_face.onnx", "hrnet.onnx"] {
+            let p = dir.join(name);
+            if std::fs::metadata(&p).map(|m| m.len() > 100_000).unwrap_or(false) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
 
 /// 背景处理模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -609,7 +692,7 @@ fn segment_pure_rust(img: &RgbaImage, bg_mode: BgMode) -> (Vec<u8>, [u8; 3], Str
             }
         }
 
-        // 清理极微小孤立前景噪点
+        // 清理极微小孤立前景噪点 + 剥离远离主体的散落背景装饰（如浅蓝底上的孤立星星/圆点/菱形，同时保留紧贴主体的呆毛与双人角色！）
         let fg_bool: Vec<bool> = bg_core.iter().map(|&b| !b).collect();
         let (fg_lbl, fg_cnt) = connected_components_4(&fg_bool, w, h);
         let mut fg_mask = vec![0u8; n];
@@ -620,10 +703,73 @@ fn segment_pure_rust(img: &RgbaImage, bg_mode: BgMode) -> (Vec<u8>, [u8; 3], Str
                     areas[l as usize] += 1;
                 }
             }
+            let mut main_l = 0usize;
+            let mut main_area = 0usize;
+            for l in 1..=(fg_cnt as usize) {
+                if areas[l] > main_area {
+                    main_area = areas[l];
+                    main_l = l;
+                }
+            }
+            // 计算距主连通域 <= 16px 的邻近保护区（保护紧邻主体的发丝/呆毛/配饰，剔除远离主体的背景散落装饰）
+            let mut near_main = vec![false; (fg_cnt + 1) as usize];
+            if main_l > 0 && bg_mode == BgMode::Transparent && fg_cnt > 1 {
+                near_main[main_l] = true;
+                let max_d = ((w.min(h) as f32) * 0.018).round().clamp(12.0, 22.0) as u16;
+                let mut dist = vec![u16::MAX; n];
+                let mut dq: VecDeque<usize> = VecDeque::with_capacity(main_area / 4 + 256);
+                for i in 0..n {
+                    if fg_lbl[i] as usize == main_l {
+                        dist[i] = 0;
+                        let x = i % w;
+                        let y = i / w;
+                        let is_bd = (x > 0 && fg_lbl[i - 1] as usize != main_l)
+                            || (x + 1 < w && fg_lbl[i + 1] as usize != main_l)
+                            || (y > 0 && fg_lbl[i - w] as usize != main_l)
+                            || (y + 1 < h && fg_lbl[i + w] as usize != main_l);
+                        if is_bd {
+                            dq.push_back(i);
+                        }
+                    }
+                }
+                while let Some(cur) = dq.pop_front() {
+                    let cd = dist[cur];
+                    if cd >= max_d {
+                        continue;
+                    }
+                    let nd = cd + 1;
+                    let x = cur % w;
+                    let y = cur / w;
+                    for nb in [
+                        if x > 0 { Some(cur - 1) } else { None },
+                        if x + 1 < w { Some(cur + 1) } else { None },
+                        if y > 0 { Some(cur - w) } else { None },
+                        if y + 1 < h { Some(cur + w) } else { None },
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        if dist[nb] > nd {
+                            dist[nb] = nd;
+                            let nl = fg_lbl[nb] as usize;
+                            if nl > 0 {
+                                near_main[nl] = true;
+                            }
+                            dq.push_back(nb);
+                        }
+                    }
+                }
+            } else {
+                near_main.fill(true);
+            }
+
             let min_fg = ((n as f64) * 0.00015).round().max(32.0) as usize;
             for i in 0..n {
                 let l = fg_lbl[i] as usize;
-                if l > 0 && areas[l] >= min_fg {
+                if l > 0
+                    && areas[l] >= min_fg
+                    && (l == main_l || near_main[l] || areas[l] * 100 >= main_area * 6)
+                {
                     fg_mask[i] = 255;
                 }
             }
@@ -667,6 +813,341 @@ fn segment_pure_rust(img: &RgbaImage, bg_mode: BgMode) -> (Vec<u8>, [u8; 3], Str
         }
     }
     (mask, bg_u8, "rust_border_fallback".to_string())
+}
+
+/// 检测并抠除**平滑渐变纯色/低饱和棚拍灰底**（如猫耳白发图的平滑渐变灰底），
+/// 返回 `Some((fg_mask, bg_field_rgb, bg_median_rgb))`。
+/// - 对左右/上下边条拟合逐行平滑背景色场 `bg_field(x, y)`，容忍人物贴底边遮挡；
+/// - 4 连通自适应漫水在遇到高亮白发/粉色模切边/粉白爱心时立即精准止步；
+/// - 自动保留主体相连大爱心与同色系浮空粉白双层爱心，同时保持零灰边！
+fn segment_gradient_studio_bg(img: &RgbaImage) -> Option<(Vec<u8>, Vec<[f32; 3]>, [u8; 3])> {
+    let w = img.width() as usize;
+    let h = img.height() as usize;
+    let n = w * h;
+    if w < 64 || h < 64 {
+        return None;
+    }
+    let raw = img.as_raw();
+    let bw = (w.min(h) / 90).clamp(3, 8);
+
+    // 1. 采样左右与顶部边缘带，检查是否属于低饱和/平滑渐变背景（而非纯色或杂乱照片）
+    let mut left_row = vec![[0.0f32; 3]; h];
+    let mut right_row = vec![[0.0f32; 3]; h];
+    let mut left_ok = vec![false; h];
+    let mut right_ok = vec![false; h];
+    let mut sats = Vec::with_capacity(h * 2 + w);
+    let mut lums = Vec::with_capacity(h * 2 + w);
+
+    let px_rgb = |x: usize, y: usize| -> [f32; 3] {
+        let o = (y * w + x) * 4;
+        [raw[o] as f32, raw[o + 1] as f32, raw[o + 2] as f32]
+    };
+
+    // 用左上、右上两角作为背景饱和度与色调基准
+    let mut corner_sats = Vec::new();
+    for y in 0..bw.min(h) {
+        for x in 0..bw.min(w) {
+            let p1 = px_rgb(x, y);
+            let p2 = px_rgb(w - 1 - x, y);
+            corner_sats.push(p1[0].max(p1[1]).max(p1[2]) - p1[0].min(p1[1]).min(p1[2]));
+            corner_sats.push(p2[0].max(p2[1]).max(p2[2]) - p2[0].min(p2[1]).min(p2[2]));
+        }
+    }
+    corner_sats.sort_by(|a, b| a.total_cmp(b));
+    let corner_sat_med = corner_sats[corner_sats.len() / 2];
+    if corner_sat_med > 28.0 {
+        return None;
+    }
+
+    for y in 0..h {
+        let mut lr = 0.0f32;
+        let mut lg = 0.0f32;
+        let mut lb = 0.0f32;
+        let mut lcnt = 0usize;
+        for x in 0..bw {
+            let p = px_rgb(x, y);
+            let sat = p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]);
+            if sat <= corner_sat_med + 22.0 && p[0].max(p[1]).max(p[2]) < 228.0 {
+                lr += p[0]; lg += p[1]; lb += p[2];
+                lcnt += 1;
+            }
+        }
+        if lcnt * 2 >= bw {
+            let c = [lr / lcnt as f32, lg / lcnt as f32, lb / lcnt as f32];
+            left_row[y] = c;
+            left_ok[y] = true;
+            sats.push(c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]));
+            lums.push(0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]);
+        }
+
+        let mut rr = 0.0f32;
+        let mut rg = 0.0f32;
+        let mut rb = 0.0f32;
+        let mut rcnt = 0usize;
+        for x in (w - bw)..w {
+            let p = px_rgb(x, y);
+            let sat = p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]);
+            if sat <= corner_sat_med + 22.0 && p[0].max(p[1]).max(p[2]) < 228.0 {
+                rr += p[0]; rg += p[1]; rb += p[2];
+                rcnt += 1;
+            }
+        }
+        if rcnt * 2 >= bw {
+            let c = [rr / rcnt as f32, rg / rcnt as f32, rb / rcnt as f32];
+            right_row[y] = c;
+            right_ok[y] = true;
+            sats.push(c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]));
+            lums.push(0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]);
+        }
+    }
+
+    let ok_rows_l = left_ok.iter().filter(|&&b| b).count();
+    let ok_rows_r = right_ok.iter().filter(|&&b| b).count();
+    if ok_rows_l * 100 < h * 55 || ok_rows_r * 100 < h * 55 || sats.len() < 40 {
+        return None;
+    }
+
+    // 校验是否为“平滑渐变”（行间跳变极小）且整体确有亮度渐变跨度
+    let mut grads = Vec::with_capacity(h * 2);
+    for y in 1..h {
+        if left_ok[y] && left_ok[y - 1] {
+            let d = (left_row[y][0] - left_row[y - 1][0]).abs()
+                + (left_row[y][1] - left_row[y - 1][1]).abs()
+                + (left_row[y][2] - left_row[y - 1][2]).abs();
+            grads.push(d / 3.0);
+        }
+        if right_ok[y] && right_ok[y - 1] {
+            let d = (right_row[y][0] - right_row[y - 1][0]).abs()
+                + (right_row[y][1] - right_row[y - 1][1]).abs()
+                + (right_row[y][2] - right_row[y - 1][2]).abs();
+            grads.push(d / 3.0);
+        }
+    }
+    grads.sort_by(|a, b| a.total_cmp(b));
+    let med_grad = grads.get(grads.len() / 2).copied().unwrap_or(99.0);
+    sats.sort_by(|a, b| a.total_cmp(b));
+    lums.sort_by(|a, b| a.total_cmp(b));
+    let sat_p90 = sats[(sats.len() * 9) / 10];
+    let lum_span = lums[(lums.len() * 95) / 100] - lums[(lums.len() * 5) / 100];
+    if med_grad > 3.5 || sat_p90 > 26.0 || lum_span < 12.0 {
+        return None;
+    }
+
+    // 2. 填补左右边界可能被前景贴边遮挡的行，并平滑生成 2D 渐变背景参考场 bg_field(x, y)
+    let fill_col = |vals: &mut [[f32; 3]], ok: &[bool]| {
+        let mut last: Option<[f32; 3]> = None;
+        for y in 0..h {
+            if ok[y] {
+                last = Some(vals[y]);
+            } else if let Some(v) = last {
+                vals[y] = v;
+            }
+        }
+        let mut next: Option<[f32; 3]> = None;
+        for y in (0..h).rev() {
+            if ok[y] {
+                next = Some(vals[y]);
+            } else if let Some(v) = next {
+                if last.is_none() {
+                    vals[y] = v;
+                } else {
+                    vals[y] = [
+                        0.5 * (vals[y][0] + v[0]),
+                        0.5 * (vals[y][1] + v[1]),
+                        0.5 * (vals[y][2] + v[2]),
+                    ];
+                }
+            }
+        }
+    };
+    fill_col(&mut left_row, &left_ok);
+    fill_col(&mut right_row, &right_ok);
+
+    // 盒式平滑左右轮廓（半径 8px），消除 JPEG 压缩条纹
+    let smooth_col = |src: &[[f32; 3]]| -> Vec<[f32; 3]> {
+        let mut dst = vec![[0.0f32; 3]; h];
+        for y in 0..h {
+            let y0 = y.saturating_sub(8);
+            let y1 = (y + 8).min(h - 1);
+            let mut s = [0.0f32; 3];
+            let cnt = (y1 - y0 + 1) as f32;
+            for yy in y0..=y1 {
+                s[0] += src[yy][0];
+                s[1] += src[yy][1];
+                s[2] += src[yy][2];
+            }
+            dst[y] = [s[0] / cnt, s[1] / cnt, s[2] / cnt];
+        }
+        dst
+    };
+    let l_sm = smooth_col(&left_row);
+    let r_sm = smooth_col(&right_row);
+
+    let mut bg_field = vec![[0.0f32; 3]; n];
+    let inv_w = 1.0 / (w.saturating_sub(1).max(1) as f32);
+    bg_field.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        let lc = l_sm[y];
+        let rc = r_sm[y];
+        for x in 0..w {
+            let t = x as f32 * inv_w;
+            row[x] = [
+                lc[0] * (1.0 - t) + rc[0] * t,
+                lc[1] * (1.0 - t) + rc[1] * t,
+                lc[2] * (1.0 - t) + rc[2] * t,
+            ];
+        }
+    });
+
+    // 3. 边缘 4-连通自适应漫水（严格对比 2D 渐变背景场 + 低饱和约束 + 局部梯度防穿墙！）
+    let max_sat = (sat_p90 + 16.0).clamp(24.0, 42.0);
+    let tol_field2 = 34.0f32 * 34.0;
+    let tol_step2 = 16.0f32 * 16.0;
+
+    let mut is_bg = vec![false; n];
+    let mut dq: VecDeque<usize> = VecDeque::with_capacity(w * 2 + h * 2);
+
+    let try_seed = |idx: usize, is_bg: &mut [bool], dq: &mut VecDeque<usize>| {
+        if is_bg[idx] {
+            return;
+        }
+        let o = idx * 4;
+        let r = raw[o] as f32;
+        let g = raw[o + 1] as f32;
+        let b = raw[o + 2] as f32;
+        let sat = r.max(g).max(b) - r.min(g).min(b);
+        let bf = bg_field[idx];
+        let d2 = (r - bf[0]).powi(2) + (g - bf[1]).powi(2) + (b - bf[2]).powi(2);
+        if sat <= max_sat && d2 <= tol_field2 && r.max(g).max(b) < 224.0 {
+            is_bg[idx] = true;
+            dq.push_back(idx);
+        }
+    };
+
+    for x in 0..w {
+        try_seed(x, &mut is_bg, &mut dq);
+        try_seed((h - 1) * w + x, &mut is_bg, &mut dq);
+    }
+    for y in 0..h {
+        try_seed(y * w, &mut is_bg, &mut dq);
+        try_seed(y * w + (w - 1), &mut is_bg, &mut dq);
+    }
+
+    while let Some(cur) = dq.pop_front() {
+        let co = cur * 4;
+        let cr = raw[co] as f32;
+        let cg = raw[co + 1] as f32;
+        let cb = raw[co + 2] as f32;
+        let x = cur % w;
+        let y = cur / w;
+        for nb in [
+            if x > 0 { Some(cur - 1) } else { None },
+            if x + 1 < w { Some(cur + 1) } else { None },
+            if y > 0 { Some(cur - w) } else { None },
+            if y + 1 < h { Some(cur + w) } else { None },
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if is_bg[nb] {
+                continue;
+            }
+            let no = nb * 4;
+            let nr = raw[no] as f32;
+            let ng = raw[no + 1] as f32;
+            let nb_c = raw[no + 2] as f32;
+            let sat = nr.max(ng).max(nb_c) - nr.min(ng).min(nb_c);
+            if sat > max_sat || nr.max(ng).max(nb_c) >= 224.0 {
+                continue;
+            }
+            let bf = bg_field[nb];
+            let d_field2 = (nr - bf[0]).powi(2) + (ng - bf[1]).powi(2) + (nb_c - bf[2]).powi(2);
+            if d_field2 > tol_field2 {
+                continue;
+            }
+            let d_step2 = (nr - cr).powi(2) + (ng - cg).powi(2) + (nb_c - cb).powi(2);
+            if d_step2 <= tol_step2 || d_field2 <= 18.0 * 18.0 {
+                is_bg[nb] = true;
+                dq.push_back(nb);
+            }
+        }
+    }
+
+    // 4. 清理微噪点，同时保留主体 + 浮空高对比图形装饰（如猫耳图左上/右上 2 颗小粉白双层爱心！）
+    let fg_bool: Vec<bool> = is_bg.iter().map(|&b| !b).collect();
+    let (fg_lbl, fg_cnt) = connected_components_4(&fg_bool, w, h);
+    if fg_cnt == 0 {
+        return None;
+    }
+    let mut areas = vec![0usize; (fg_cnt + 1) as usize];
+    let mut vivid_px = vec![0usize; (fg_cnt + 1) as usize];
+    for i in 0..n {
+        let l = fg_lbl[i] as usize;
+        if l == 0 { continue; }
+        areas[l] += 1;
+        let o = i * 4;
+        let r = raw[o] as f32;
+        let g = raw[o + 1] as f32;
+        let b = raw[o + 2] as f32;
+        let bf = bg_field[i];
+        let d2 = (r - bf[0]).powi(2) + (g - bf[1]).powi(2) + (b - bf[2]).powi(2);
+        if d2 >= 44.0 * 44.0 {
+            vivid_px[l] += 1;
+        }
+    }
+    let mut main_l = 0usize;
+    let mut main_area = 0usize;
+    for l in 1..=(fg_cnt as usize) {
+        if areas[l] > main_area {
+            main_area = areas[l];
+            main_l = l;
+        }
+    }
+    let min_ornament = ((n as f64) * 0.0005).round().max(120.0) as usize;
+    let mut fg_mask = vec![0u8; n];
+    for i in 0..n {
+        let l = fg_lbl[i] as usize;
+        if l == 0 { continue; }
+        let keep_comp = l == main_l
+            || (areas[l] >= min_ornament && vivid_px[l] * 100 >= areas[l] * 55);
+        if keep_comp {
+            fg_mask[i] = 255;
+        }
+    }
+
+    // 5. 针对 2D 渐变背景做 1~2px 外沿防灰边净化
+    let orig_m = fg_mask.clone();
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let idx = y * w + x;
+            if orig_m[idx] < 128 { continue; }
+            if orig_m[idx - 1] < 128 || orig_m[idx + 1] < 128 || orig_m[idx - w] < 128 || orig_m[idx + w] < 128 {
+                let o = idx * 4;
+                let r = raw[o] as f32;
+                let g = raw[o + 1] as f32;
+                let b = raw[o + 2] as f32;
+                let sat = r.max(g).max(b) - r.min(g).min(b);
+                let bf = bg_field[idx];
+                let d2 = (r - bf[0]).powi(2) + (g - bf[1]).powi(2) + (b - bf[2]).powi(2);
+                if sat <= max_sat + 6.0 && d2 <= 38.0 * 38.0 {
+                    fg_mask[idx] = 0;
+                }
+            }
+        }
+    }
+
+    let fg_cnt_px = fg_mask.iter().filter(|&&v| v > 0).count();
+    let fg_frac = fg_cnt_px as f64 / n.max(1) as f64;
+    if !(0.06..=0.92).contains(&fg_frac) {
+        return None;
+    }
+
+    let mid_c = l_sm[h / 2];
+    let bg_med = [
+        mid_c[0].round().clamp(0.0, 255.0) as u8,
+        mid_c[1].round().clamp(0.0, 255.0) as u8,
+        mid_c[2].round().clamp(0.0, 255.0) as u8,
+    ];
+    Some((fg_mask, bg_field, bg_med))
 }
 
 /// 清理前景外沿 1px 抗锯齿背景渗色白边/黑边。
@@ -715,7 +1196,7 @@ fn decontaminate_fg_edges(img: &mut RgbaImage, fg_mask: &mut [u8], bg_rgb: [u8; 
     }
 }
 
-/// 执行完整抠图（自动优先原生 Alpha / 已下载 ONNX 模型 / 纯 Rust 四边漫水+空腔镂空）并构图至 `1280×960`。
+/// 执行完整抠图（自动优先原生 Alpha / 渐变灰底自适应抠图 + 已下载 DirectML ONNX 模型融合 / 纯 Rust 四边漫水+空腔镂空）并构图至 `1280×960`。
 pub fn extract_foreground_and_compose(
     img: &RgbaImage,
     cfg: &ComposeConfig,
@@ -724,39 +1205,95 @@ pub fn extract_foreground_and_compose(
     let src_w = img.width();
     let src_h = img.height();
 
+    // 自动探测本机已下载的 ONNX 抠图模型（当调用方未显式传入且图像达到真实立绘分辨率时自动启用 DirectML GPU）
+    let auto_model: Option<PathBuf> = if onnx_matting_model.is_none()
+        && cfg.bg_mode != BgMode::Keep
+        && src_w.min(src_h) >= 400
+    {
+        find_default_matting_model()
+    } else {
+        None
+    };
+    let effective_model = onnx_matting_model.or(auto_model.as_deref());
+
     let (mut src_img, mut src_mask, bg_rgb, method) = if cfg.bg_mode == BgMode::Keep {
         let (_, bg_u8, m) = segment_pure_rust(img, BgMode::Keep);
         (img.clone(), vec![255u8; (src_w * src_h) as usize], bg_u8, m)
     } else if has_meaningful_alpha(img) {
         let m: Vec<u8> = img.as_raw().chunks_exact(4).map(|p| p[3]).collect();
         (img.clone(), m, [238, 247, 242], "source_alpha".to_string())
-    } else if let Some(model_path) = onnx_matting_model {
-        match zx_ai::directml::run_matting_onnx(img, model_path) {
-            Ok(gray) if gray.width() == src_w && gray.height() == src_h => {
-                let (bg_f, _, _) = estimate_border_bg_color(img);
-                let bg_u8 = [
-                    bg_f[0].round().clamp(0.0, 255.0) as u8,
-                    bg_f[1].round().clamp(0.0, 255.0) as u8,
-                    bg_f[2].round().clamp(0.0, 255.0) as u8,
-                ];
-                let m: Vec<u8> = gray
-                    .as_raw()
-                    .iter()
-                    .map(|&v| if v >= 128 { 255 } else { 0 })
-                    .collect();
-                (img.clone(), m, bg_u8, "onnx_directml_matting".to_string())
+    } else {
+        let (bg_f, uniform_ratio, inlier_std) = estimate_border_bg_color(img);
+        let bg_u8_est = [
+            bg_f[0].round().clamp(0.0, 255.0) as u8,
+            bg_f[1].round().clamp(0.0, 255.0) as u8,
+            bg_f[2].round().clamp(0.0, 255.0) as u8,
+        ];
+        // 纯色均一底（如纯白底赛璐璐、纯浅蓝底 Q 版、单测纯白空腔图）：纯 Rust 像素级漫水+封闭空腔镂空零失真
+        let is_clean_solid_bg = uniform_ratio >= 0.52 && inlier_std <= 7.0;
+        let grad_res = if !is_clean_solid_bg {
+            segment_gradient_studio_bg(img)
+        } else {
+            None
+        };
+
+        // 若存在 ONNX 模型且（用户显式指定 OR 非纯色均一底），优先在 DirectML GPU 上运行推理！
+        let try_onnx = effective_model.is_some()
+            && (onnx_matting_model.is_some() || !is_clean_solid_bg);
+
+        let onnx_res: Option<Vec<u8>> = if try_onnx {
+            effective_model.and_then(|model_path| {
+                match zx_ai::directml::run_matting_onnx(img, model_path) {
+                    Ok(gray) if gray.width() == src_w && gray.height() == src_h => {
+                        let m: Vec<u8> = gray
+                            .as_raw()
+                            .iter()
+                            .map(|&v| if v >= 128 { 255 } else { 0 })
+                            .collect();
+                        let fg_cnt = m.iter().filter(|&&v| v > 0).count();
+                        let frac = fg_cnt as f64 / (src_w as f64 * src_h as f64).max(1.0);
+                        if (0.02..=0.97).contains(&frac) {
+                            Some(m)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            })
+        } else {
+            None
+        };
+
+        match (onnx_res, grad_res) {
+            (Some(mut om), Some((gm, _bg_field, g_bg_rgb))) => {
+                // DirectML ONNX 精抠主体 + 渐变灰底高对比装饰融合（保留猫耳图背后 4 颗粉白双层爱心！）
+                let n = (src_w * src_h) as usize;
+                for i in 0..n {
+                    if gm[i] >= 128 {
+                        om[i] = 255;
+                    }
+                }
+                (img.clone(), om, g_bg_rgb, "onnx_directml+gradient_studio".to_string())
             }
-            _ => {
+            (Some(om), None) => {
+                (img.clone(), om, bg_u8_est, "onnx_directml_matting".to_string())
+            }
+            (None, Some((gm, _bg_field, g_bg_rgb))) => {
+                (img.clone(), gm, g_bg_rgb, "rust_gradient_studio".to_string())
+            }
+            (None, None) => {
                 let (m, bg_u8, meth) = segment_pure_rust(img, cfg.bg_mode);
                 (img.clone(), m, bg_u8, meth)
             }
         }
-    } else {
-        let (m, bg_u8, meth) = segment_pure_rust(img, cfg.bg_mode);
-        (img.clone(), m, bg_u8, meth)
     };
 
-    if cfg.bg_mode == BgMode::Transparent && method != "source_alpha" {
+    if cfg.bg_mode == BgMode::Transparent
+        && method != "source_alpha"
+        && method != "rust_gradient_studio"
+        && method != "onnx_directml+gradient_studio"
+    {
         decontaminate_fg_edges(&mut src_img, &mut src_mask, bg_rgb);
     }
 
@@ -868,7 +1405,10 @@ pub fn extract_foreground_and_compose(
         CANVAS_H,
         Rgba([bg_rgb[0], bg_rgb[1], bg_rgb[2], if cfg.bg_mode == BgMode::Keep { 255 } else { 0 }]),
     );
-    let mut fg_mask = vec![0u8; (CANVAS_W * CANVAS_H) as usize];
+    let mut fg_mask = vec![
+        if cfg.bg_mode == BgMode::Keep { 255u8 } else { 0u8 };
+        (CANVAS_W * CANVAS_H) as usize
+    ];
 
     if cfg.rotation_deg.abs() < 0.05 {
         let nw = ((crop_w as f64 * final_scale).round() as u32).max(1);

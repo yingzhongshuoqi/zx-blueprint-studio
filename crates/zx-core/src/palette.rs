@@ -23,6 +23,19 @@ pub const SHAPE_PARALLELOGRAM: i32 = 361365;
 pub const SHAPE_HEART: i32 = 361366;
 pub const SHAPE_STAR: i32 = 361367;
 
+/// 模切贴纸外描边类型（复刻卡比/山田凉双层彩白粗边或纯白贴纸粗边）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DieCutBorderKind {
+    /// 无额外模切外边
+    #[default]
+    None,
+    /// 单层纯象牙白粗描边（+white_expand_px）
+    White,
+    /// 双层外彩内白粗描边（外层点缀彩边 + 内层象牙白边）
+    DoubleAccentWhite,
+}
+
 pub const PALETTE_IDS: [i32; 20] = [
     354530, 364325, 364326, 364327, 364328,
     364329, 364330, 364331, 364332, 364333,
@@ -790,6 +803,77 @@ pub fn clamp_sticker(s: &mut Sticker) {
     }
 }
 
+/// 将一组平滑主体图形做同心等距外扩 `expand_px`，生成严格合法且不越界的描边/模切底形列表。
+///
+/// 针对不同官方形状的归一化跨度自动补偿 X/Y 扩展量（例如梯形/平行四边形/六边形/三角形），
+/// 保证视觉描边宽度在各方向均匀光滑，并强制 `Transparency = 100` 且经 `clamp_sticker` 守恒。
+pub fn build_concentric_offset_stickers(
+    base_stickers: &[Sticker],
+    expand_px: f64,
+    paster_id: i32,
+) -> Vec<Sticker> {
+    let exp = expand_px.max(0.0);
+    let mut out = Vec::with_capacity(base_stickers.len());
+    for s in base_stickers {
+        let (cx, cy) = s.center();
+        let (kx, ky) = match s.shape_id {
+            SHAPE_TRAPEZOID => (1.0, 1.0 / 0.6),
+            SHAPE_PARALLELOGRAM => (1.0, 1.0 / 0.625),
+            SHAPE_HEXAGON => (1.0, 1.0 / 0.866026),
+            SHAPE_TRIANGLE => (1.18, 1.15),
+            SHAPE_HEART => (1.04, 1.22),
+            SHAPE_STAR => (1.05, 1.05),
+            _ => (1.0, 1.0),
+        };
+        let nw = (s.size_x + 2.0 * exp * kx).max(MIN_SIZE);
+        let nh = (s.size_y + 2.0 * exp * ky).max(MIN_SIZE);
+        let mut expanded = Sticker {
+            flip_type: 0,
+            group_id: -1,
+            paster_id,
+            position_x: cx - nw * 0.5,
+            position_y: cy - nh * 0.5,
+            rotation: s.rotation,
+            shape_id: s.shape_id,
+            size_x: nw,
+            size_y: nh,
+            transparency: 100,
+        };
+        clamp_sticker(&mut expanded);
+        out.push(expanded);
+    }
+    out
+}
+
+/// 一键生成模切贴纸外描边底层序列（按 Z 轴由底到顶排好：双层模式下先外彩边、再内白边）。
+pub fn build_die_cut_border_stickers(
+    base_stickers: &[Sticker],
+    kind: DieCutBorderKind,
+    accent_paster_id: i32,
+    white_expand_px: f64,
+    accent_expand_px: f64,
+) -> Vec<Sticker> {
+    match kind {
+        DieCutBorderKind::None => Vec::new(),
+        DieCutBorderKind::White => {
+            build_concentric_offset_stickers(base_stickers, white_expand_px, 364341)
+        }
+        DieCutBorderKind::DoubleAccentWhite => {
+            let mut out = build_concentric_offset_stickers(
+                base_stickers,
+                accent_expand_px.max(white_expand_px + 4.0),
+                accent_paster_id,
+            );
+            out.extend(build_concentric_offset_stickers(
+                base_stickers,
+                white_expand_px,
+                364341,
+            ));
+            out
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -845,5 +929,31 @@ mod tests {
         assert_eq!(skin.glaze_paster_id, Some(354530));
         assert_eq!(skin.glaze_alpha, 28);
         assert_eq!(skin.effective_rgb, [238, 227, 223]);
+    }
+
+    #[test]
+    fn test_concentric_offset_and_die_cut() {
+        let base = vec![
+            Sticker::new_centered(SHAPE_ELLIPSE, 364335, 20.0, 20.0, 40.0, 40.0, 25, 100),
+            Sticker::new_centered(SHAPE_TRAPEZOID, 354530, 500.0, 450.0, 120.0, 80.0, 15, 100),
+            Sticker::new_centered(SHAPE_TRIANGLE, 364337, 620.0, 320.0, 90.0, 110.0, 310, 100),
+        ];
+        let outlined = build_concentric_offset_stickers(&base, 8.0, 364343);
+        assert_eq!(outlined.len(), base.len());
+        for (orig, exp) in base.iter().zip(outlined.iter()) {
+            assert_eq!(exp.paster_id, 364343);
+            assert_eq!(exp.transparency, 100);
+            assert!(exp.size_x >= orig.size_x);
+            assert!(exp.size_y >= orig.size_y);
+            assert!(sticker_bounds_valid(exp));
+            assert!(!sticker_outside(exp));
+        }
+        let double = build_die_cut_border_stickers(&base, DieCutBorderKind::DoubleAccentWhite, 364337, 14.0, 22.0);
+        assert_eq!(double.len(), base.len() * 2);
+        assert_eq!(double[0].paster_id, 364337);
+        assert_eq!(double[base.len()].paster_id, 364341);
+        for s in &double {
+            assert!(sticker_bounds_valid(s));
+        }
     }
 }

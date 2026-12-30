@@ -22,7 +22,10 @@ const GLAZE_SHAPES: [i32; 6] = [
     SHAPE_PARALLELOGRAM,
 ];
 
-/// 在 `FaceBase / FaceShadow / FaceLineart` 之上、`Eyes / FrontHair` 之下插入共享肤色罩色层。
+/// 在 `FaceBase / FaceShadow / FaceLineart` 之上、`Eyes / FrontHair` 之下插入**唯一 1 张**共享肤色罩色层（白言言铁律）：
+/// - 覆盖整张脸 + 脖颈亮肤区，利用 `M_free`（上方 100% 不透明前发/耳廓/描边自动切齐！）
+///   与 `M_out`（下方深色服饰/背景零溢出约束！）精准拟合唯一 1 张光滑大图形，
+///   从数学上保证整张脸与脖颈肤色 100% 如奶油般均匀，绝无斑驳补丁或冷白贴片！
 pub fn insert_shared_skin_glaze(
     layers: &mut Vec<ArtisanSticker>,
     draft: &CelDraft,
@@ -38,8 +41,23 @@ pub fn insert_shared_skin_glaze(
     let mut sy1 = 0u32;
     let mut has_skin = false;
 
+    let mut skin_below_face = 0usize;
     for reg in &draft.regions {
-        if reg.is_skin_glaze_member || reg.slot == ColorSlot::Skin {
+        if (reg.is_skin_glaze_member || reg.slot == ColorSlot::Skin) && reg.area >= 260 {
+            if let Some(f) = &draft.face {
+                let fw = f.face_box[2].saturating_sub(f.face_box[0]);
+                let fh = f.face_box[3].saturating_sub(f.face_box[1]);
+                let in_head_neck = reg.bbox[2] > f.face_box[0].saturating_sub(fw / 5)
+                    && reg.bbox[0] < (f.face_box[2] + fw / 5).min(CANVAS_W)
+                    && reg.bbox[3] > f.face_box[1].saturating_sub(fh / 6)
+                    && reg.bbox[1] < (f.face_box[3] + (fh * 75) / 100).min(CANVAS_H);
+                if !in_head_neck {
+                    continue;
+                }
+                if reg.bbox[1] >= f.face_box[3].saturating_sub(12) {
+                    skin_below_face += reg.area;
+                }
+            }
             has_skin = true;
             sx0 = sx0.min(reg.bbox[0]);
             sy0 = sy0.min(reg.bbox[1]);
@@ -47,10 +65,22 @@ pub fn insert_shared_skin_glaze(
             sy1 = sy1.max(reg.bbox[3]);
         }
     }
-    if !has_skin {
-        if let Some(f) = &draft.face {
+    if let Some(f) = &draft.face {
+        if !has_skin {
             [sx0, sy0, sx1, sy1] = f.face_box;
             has_skin = true;
+        } else {
+            // 严格贴合真实肤色区域：无明显裸露脖颈（如 Q 版芙宁娜）时严格锁死 sy1 <= face_box[3]，100% 消除衣领紫灰圈！
+            let fw = f.face_box[2].saturating_sub(f.face_box[0]);
+            let fh = f.face_box[3].saturating_sub(f.face_box[1]);
+            sx0 = sx0.max(f.face_box[0].saturating_sub(fw / 5));
+            sy0 = sy0.max(f.face_box[1].saturating_sub(fh / 8));
+            sx1 = sx1.min((f.face_box[2] + fw / 5).min(CANVAS_W));
+            if skin_below_face >= 1_200 {
+                sy1 = sy1.min((f.face_box[3] + (fh * 88) / 100).min(CANVAS_H));
+            } else {
+                sy1 = sy1.min(f.face_box[3].saturating_sub(4));
+            }
         }
     }
     if !has_skin || sx1 <= sx0 + 12 || sy1 <= sy0 + 12 {
@@ -76,30 +106,141 @@ pub fn insert_shared_skin_glaze(
     }
 
     let glaze_pid = draft.skin_glaze_paster_id;
-    let glaze_alpha = draft.skin_glaze_alpha.clamp(6, 45);
-    let cx = 0.5 * (sx0 + sx1) as f64;
-    let cy = 0.5 * (sy0 + sy1) as f64;
-    let w = ((sx1 - sx0) as f64 * 0.96).max(16.0);
-    let h = ((sy1 - sy0) as f64 * 0.96).max(16.0);
+    let glaze_alpha = draft.skin_glaze_alpha.clamp(10, 38);
+    let base_cx = 0.5 * (sx0 + sx1) as f64;
+    let base_cy = 0.5 * (sy0 + sy1) as f64;
+    let base_w = ((sx1 - sx0) as f64 * 1.06).max(20.0);
+    let base_h = ((sy1 - sy0) as f64 * 1.06).max(20.0);
     let rot = draft
         .face
         .as_ref()
         .map(|f| f.eye_tilt_deg.round() as i32)
         .unwrap_or(0);
 
-    let s_glaze = Sticker::new_centered(SHAPE_ELLIPSE, glaze_pid, cx, cy, w, h, rot, glaze_alpha);
+    // 在 1/4 降采样上以三态掩码精修唯一 1 张共享肤罩：
+    // M_in = 脸/脖颈肤色，M_free = 上方不透明前发/双眼/饰品/暗线，M_out = 背景/后发/深色衣领！
+    let pad = 48u32;
+    let bx0 = sx0.saturating_sub(pad);
+    let by0 = sy0.saturating_sub(pad);
+    let bx1 = (sx1 + pad).min(CANVAS_W);
+    let by1 = (sy1 + pad).min(CANVAS_H);
+    let step = 4usize;
+    let mut best_s = Sticker::new_centered(SHAPE_ELLIPSE, glaze_pid, base_cx, base_cy, base_w, base_h, rot, glaze_alpha);
+    let score_skin_glaze = |s: &Sticker| -> f64 {
+        let (cx, cy) = s.center();
+        let mut hit_in = 0.0f64;
+        let mut miss_in = 0.0f64;
+        let mut hit_out = 0.0f64;
+        let mut y = by0 as usize;
+        while y < by1 as usize {
+            let row = y * CANVAS_W as usize;
+            let mut x = bx0 as usize;
+            while x < bx1 as usize {
+                let rid = draft.label_map[row + x];
+                let (state, out_w) = if rid < 0 {
+                    (0u8, 1.0f64)
+                } else {
+                    let reg = &draft.regions[rid as usize];
+                    if reg.is_skin_glaze_member || reg.slot == ColorSlot::Skin || reg.slot == ColorSlot::SkinShadow {
+                        (1u8, 0.0)
+                    } else if reg.is_lineart
+                        || reg.slot == ColorSlot::HairBase
+                        || reg.slot == ColorSlot::HairShadow
+                        || reg.slot == ColorSlot::Eyes
+                        || reg.slot == ColorSlot::OutfitAccent
+                    {
+                        (2u8, 0.0)
+                    } else if reg.slot == ColorSlot::OutfitMain {
+                        // 深色衣领位于 Z2（罩层下方），任何溢出都会在衣领上染出刺眼紫灰圈，重罚 2.0×！
+                        (0u8, 2.0)
+                    } else {
+                        (0u8, 1.0)
+                    }
+                };
+                let inside = eval_shape_sdf(
+                    s.shape_id,
+                    x as f32 + 0.5,
+                    y as f32 + 0.5,
+                    cx as f32,
+                    cy as f32,
+                    s.size_x as f32,
+                    s.size_y as f32,
+                    s.rotation as f32,
+                ) <= 0.0;
+                if state == 1 {
+                    if inside { hit_in += 1.0; } else { miss_in += 1.0; }
+                } else if state == 0 && inside {
+                    hit_out += out_w;
+                }
+                x += step;
+            }
+            y += step;
+        }
+        // 严禁溢出到下方深蓝衣领/背景（hit_out 权重 26.0×，彻底消除 Q 版下巴外围紫灰圆圈！）
+        hit_in * 4.5 - miss_in * 5.2 - hit_out * 26.0
+    };
+
+    // 唯一共享肤色罩层严格锁定光滑椭圆（SHAPE_ELLIPSE），绝不使用生硬矩形切出方框边界！
+    let mut best_sc = score_skin_glaze(&best_s);
+    for &(kw, kh) in &[(0.78, 0.78), (0.86, 0.86), (0.94, 0.92), (1.02, 0.98), (1.10, 1.06)] {
+        let mut c = Sticker::new_centered(
+            SHAPE_ELLIPSE,
+            glaze_pid,
+            base_cx,
+            base_cy,
+            (base_w * kw).max(18.0),
+            (base_h * kh).max(18.0),
+            rot,
+            glaze_alpha,
+        );
+        clamp_sticker(&mut c);
+        let sc = score_skin_glaze(&c);
+        if sc > best_sc {
+            best_sc = sc;
+            best_s = c;
+        }
+    }
+    for &d in &[20.0f64, 10.0, 5.0, 2.0, 1.0] {
+        for _ in 0..2 {
+            let mut imp = false;
+            let (cx, cy) = best_s.center();
+            let props = [
+                Sticker::new_centered(best_s.shape_id, glaze_pid, cx + d, cy, best_s.size_x, best_s.size_y, best_s.rotation, glaze_alpha),
+                Sticker::new_centered(best_s.shape_id, glaze_pid, cx - d, cy, best_s.size_x, best_s.size_y, best_s.rotation, glaze_alpha),
+                Sticker::new_centered(best_s.shape_id, glaze_pid, cx, cy + d, best_s.size_x, best_s.size_y, best_s.rotation, glaze_alpha),
+                Sticker::new_centered(best_s.shape_id, glaze_pid, cx, cy - d, best_s.size_x, best_s.size_y, best_s.rotation, glaze_alpha),
+                Sticker::new_centered(best_s.shape_id, glaze_pid, cx, cy, (best_s.size_x + d * 1.6).max(18.0), best_s.size_y, best_s.rotation, glaze_alpha),
+                Sticker::new_centered(best_s.shape_id, glaze_pid, cx, cy, (best_s.size_x - d * 1.6).max(18.0), best_s.size_y, best_s.rotation, glaze_alpha),
+                Sticker::new_centered(best_s.shape_id, glaze_pid, cx, cy, best_s.size_x, (best_s.size_y + d * 1.6).max(18.0), best_s.rotation, glaze_alpha),
+                Sticker::new_centered(best_s.shape_id, glaze_pid, cx, cy, best_s.size_x, (best_s.size_y - d * 1.6).max(18.0), best_s.rotation, glaze_alpha),
+            ];
+            for mut c in props {
+                clamp_sticker(&mut c);
+                let sc = score_skin_glaze(&c);
+                if sc > best_sc + 0.5 {
+                    best_sc = sc;
+                    best_s = c;
+                    imp = true;
+                }
+            }
+            if !imp {
+                break;
+            }
+        }
+    }
+
     let meta = SemanticLayerMeta {
         id: "skin_shared_glaze_0".to_string(),
-        name: format!("共享肤色罩层（{}%柔润）", glaze_alpha),
+        name: format!("唯一共享肤色罩层（{}%柔润）", glaze_alpha),
         group: SemanticGroup::SkinGlaze,
         color_slot: ColorSlot::Skin,
         visible: true,
-        locked: false,
+        locked: true,
         is_glaze: true,
         role: "shared_skin_glaze".to_string(),
     };
 
-    layers.insert(insert_idx, ArtisanSticker { sticker: s_glaze, meta });
+    layers.insert(insert_idx, ArtisanSticker { sticker: best_s, meta });
     1
 }
 

@@ -7,6 +7,11 @@
 
 ## 核心亮点
 
+- **双求解引擎（光滑矢量叠层默认 + 精细几何雕刻按需切换）**：
+  - **光滑矢量叠层 (`--mode smooth`，默认)**：按连通纯色块执行中轴平滑覆盖与「同形放大垫底」统一粗描边，达标即停绝不硬凑 400 层，卡比/小樱类扁平矢量图自然收敛于 60~160 层，零多余废层、轮廓丝滑平整！
+  - **模切贴纸外描边 (`--die-cut white | double`)**：一键生成卡比/山田凉同款纯白粗描边或双层彩白模切粗边。
+  - **精细几何雕刻 (`--mode carve`)**：面向复杂折纸/厚涂插画的高精度细节还原。
+- **✨ 扁平矢量底图助手（零包体膨胀）**：内置 3 套黄金中文提示词（支持附带《诛仙世界》官方 20 色色卡约束一键复制去豆包/即梦免费生图），同时支持 OpenAI / Gemini / 硅基流动 / 豆包方舟 API 一键图生图直连与对比应用。
 - **画师赛璐璐转译引擎 (`CelDraft`)**：CIELAB 保边双边滤波与碎斑吞并、冷暖线稿自动判定、官方 20 色离散调色配方（内置白言言经典肤色「象牙白 + 28% 樱粉」共享罩色层），杜绝抗锯齿脏边与星形杂刺。
 - **语义 Z 轴分层与「你盖我、我盖你」矢量分解**：自动排出后发 → 服饰 → 脸底 → 五官微线 → 共享肤色罩色 → 眼睛 → 前发刘海 → 装饰的严格层序；支持「垫底切线」匀称勾线与负空间凹曲线精准裁切。
 - **跨显卡硬件加速 (`wgpu` DX12 / Vulkan + DirectML)**：在 WGSL Compute Shader 中实现全部 8 形状解析 SDF 联合贴边优化，无缝兼容 NVIDIA / AMD / Intel 独显与核显，并内置完全同构的 Rayon CPU 多核回退。
@@ -70,8 +75,14 @@ cargo run --release -p zx-desktop -- --headless --port 18888
 # 查看可用 GPU (DX12/Vulkan) 与 DirectML/CPU 加速环境
 zx-cli devices
 
-# 生成客单级蓝图（支持 lean / artisan / master 与 11 套模板）
-zx-cli generate "立绘.png" --preset artisan --template transparent --out "成品.info"
+# 列出 3 套豆包/即梦扁平矢量黄金提示词模板
+zx-cli prompts
+
+# 生成光滑矢量贴纸蓝图（默认 smooth 模式，支持 --die-cut none|white|double 与 --outline-width）
+zx-cli generate "立绘.png" --mode smooth --die-cut double --outline-width 3.5 --preset artisan --template transparent --out "成品.info"
+
+# 复杂折纸/厚涂图可切换精细几何雕刻模式
+zx-cli generate "折纸立绘.jpg" --mode carve --preset artisan --template transparent --out "精雕成品.info"
 
 # 仅生成 20 色画师赛璐璐色稿预审图
 zx-cli draft "立绘.png" --out "draft.png"

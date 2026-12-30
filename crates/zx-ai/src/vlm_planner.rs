@@ -2,6 +2,7 @@
 //!
 //! 所有用户 API Key 仅保存于本地 `.gitignore` 忽略的 `user_config.json`，严禁写入代码或入库！
 
+use crate::img2img::Img2ImgConfig;
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -80,7 +81,10 @@ impl VlmConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserConfig {
+    #[serde(default)]
     pub vlm: VlmConfig,
+    #[serde(default)]
+    pub img2img: Img2ImgConfig,
     #[serde(default = "default_mirror")]
     pub preferred_mirror: String,
     #[serde(default)]
@@ -97,6 +101,7 @@ impl Default for UserConfig {
     fn default() -> Self {
         Self {
             vlm: VlmConfig::default(),
+            img2img: Img2ImgConfig::default(),
             preferred_mirror: default_mirror(),
             models_dir: String::new(),
             game_blueprint_dir: String::new(),

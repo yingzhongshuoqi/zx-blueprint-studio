@@ -174,13 +174,13 @@ impl ModelHub {
         vec![
             ModelSpec {
                 id: ModelId::U2NetLight,
-                name: "U2NetP 极速轻量抠图".into(),
+                name: "RMBG-1.4 极速轻量抠图".into(),
                 task: "matting".into(),
                 filename: ModelId::U2NetLight.filename().into(),
-                approx_size_mb: 44,
-                description: "体积小巧、核显/CPU 均可毫秒级抠图，适合低速网络与轻薄本。".into(),
-                modelscope_url: "https://modelscope.cn/models/briaai/RMBG-1.4/resolve/master/onnx/model_quantized.onnx".into(),
-                hf_mirror_url: "https://hf-mirror.com/briaai/RMBG-1.4/resolve/main/onnx/model_quantized.onnx".into(),
+                approx_size_mb: 42,
+                description: "体积小巧（42MB 量化版）、核显/CPU 均可流畅抠图，适合低速网络与轻薄本。".into(),
+                modelscope_url: "https://hf-mirror.com/briaai/RMBG-1.4/resolve/main/onnx/model_quantized.onnx".into(),
+                hf_mirror_url: "https://huggingface.co/briaai/RMBG-1.4/resolve/main/onnx/model_quantized.onnx".into(),
                 expected_sha256: None,
             },
             ModelSpec {
@@ -189,9 +189,9 @@ impl ModelHub {
                 task: "matting".into(),
                 filename: ModelId::IsnetAnime.filename().into(),
                 approx_size_mb: 168,
-                description: "专为二次元立绘、发丝与复杂衣摆训练，透明底镂空锐利干净。".into(),
-                modelscope_url: "https://modelscope.cn/models/skytnt/anime-seg/resolve/master/isnetis.onnx".into(),
-                hf_mirror_url: "https://hf-mirror.com/skytnt/anime-seg/resolve/main/isnetis.onnx".into(),
+                description: "专为二次元立绘、发丝、猫耳与渐变灰底训练，透明底镂空锐利干净。".into(),
+                modelscope_url: "https://hf-mirror.com/skytnt/anime-seg/resolve/main/isnetis.onnx".into(),
+                hf_mirror_url: "https://huggingface.co/skytnt/anime-seg/resolve/main/isnetis.onnx".into(),
                 expected_sha256: None,
             },
             ModelSpec {
@@ -199,10 +199,10 @@ impl ModelHub {
                 name: "BiRefNet 发烧级高精度抠图".into(),
                 task: "matting".into(),
                 filename: ModelId::BiRefNetGeneral.filename().into(),
-                approx_size_mb: 224,
-                description: "旗舰级高分辨率双参考抠图模型，发梢/薄纱/复杂背景极限精抠。".into(),
-                modelscope_url: "https://modelscope.cn/models/onnx-community/BiRefNet_lite-ONNX/resolve/main/onnx/model_fp16.onnx".into(),
-                hf_mirror_url: "https://hf-mirror.com/onnx-community/BiRefNet_lite-ONNX/resolve/main/onnx/model_fp16.onnx".into(),
+                approx_size_mb: 109,
+                description: "旗舰级 FP16 双参考高分辨率抠图模型，发梢/薄纱/复杂背景极限精抠。".into(),
+                modelscope_url: "https://hf-mirror.com/onnx-community/BiRefNet_lite-ONNX/resolve/main/onnx/model_fp16.onnx".into(),
+                hf_mirror_url: "https://huggingface.co/onnx-community/BiRefNet_lite-ONNX/resolve/main/onnx/model_fp16.onnx".into(),
                 expected_sha256: None,
             },
             ModelSpec {
@@ -210,10 +210,10 @@ impl ModelHub {
                 name: "HRNet 动漫五官关键点".into(),
                 task: "landmarks".into(),
                 filename: ModelId::HrnetAnimeFace.filename().into(),
-                approx_size_mb: 28,
-                description: "精准锁定二次元双眼、睫毛弧度、眉毛、鼻尖与微笑嘴角锚点。".into(),
-                modelscope_url: "https://modelscope.cn/models/hysts/anime-face-detector/resolve/master/hrnet_anime_face.onnx".into(),
-                hf_mirror_url: "https://hf-mirror.com/hysts/anime-face-detector/resolve/main/hrnet_anime_face.onnx".into(),
+                approx_size_mb: 37,
+                description: "精准锁定二次元 28 点双眼、睫毛弧度、眉毛、鼻尖与微笑嘴角锚点（支持导入本机 hrnet.onnx）。".into(),
+                modelscope_url: "https://hf-mirror.com/deepghs/anime_face_detection/resolve/main/face_detect_v1.4_n/model.onnx".into(),
+                hf_mirror_url: "https://huggingface.co/deepghs/anime_face_detection/resolve/main/face_detect_v1.4_n/model.onnx".into(),
                 expected_sha256: None,
             },
         ]
@@ -381,7 +381,7 @@ impl ModelHub {
         Ok(freed)
     }
 
-    /// 并发测速 ModelScope 与 HF-Mirror，返回更快的镜像源。
+    /// 并发测速国内镜像与上游源，自动过滤 HTML 登录/错误页并返回最快二进制源。
     pub async fn probe_fastest_mirror(&self, spec: &ModelSpec) -> (&'static str, String) {
         let probe = |url: String, tag: &'static str| {
             let client = self.client.clone();
@@ -394,6 +394,14 @@ impl ModelHub {
                     .await;
                 match resp {
                     Ok(r) if r.status().is_success() || r.status().is_redirection() => {
+                        let ct = r
+                            .headers()
+                            .get(reqwest::header::CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if ct.contains("text/html") {
+                            return None;
+                        }
                         Some((tag, url, t0.elapsed()))
                     }
                     _ => None,
@@ -401,18 +409,18 @@ impl ModelHub {
             }
         };
 
-        let (ms, hf) = tokio::join!(
-            probe(spec.modelscope_url.clone(), "ModelScope"),
-            probe(spec.hf_mirror_url.clone(), "HF-Mirror")
+        let (m1, m2) = tokio::join!(
+            probe(spec.modelscope_url.clone(), "HF-Mirror 国内直连"),
+            probe(spec.hf_mirror_url.clone(), "HuggingFace 备用源")
         );
 
-        match (ms, hf) {
+        match (m1, m2) {
             (Some((t1, u1, d1)), Some((t2, u2, d2))) => {
                 if d1 <= d2 { (t1, u1) } else { (t2, u2) }
             }
             (Some((t1, u1, _)), None) => (t1, u1),
             (None, Some((t2, u2, _))) => (t2, u2),
-            (None, None) => ("ModelScope", spec.modelscope_url.clone()),
+            (None, None) => ("HF-Mirror 国内直连", spec.modelscope_url.clone()),
         }
     }
 
@@ -515,6 +523,14 @@ impl ModelHub {
         let status = resp.status();
         if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
             bail!("HTTP 状态异常: {status}");
+        }
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if ct.contains("text/html") {
+            bail!("镜像源返回 HTML 页面而非 ONNX 二进制流 (Content-Type: {ct})");
         }
 
         let is_resuming = status == reqwest::StatusCode::PARTIAL_CONTENT && existing_len > 0;

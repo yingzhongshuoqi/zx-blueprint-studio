@@ -5,16 +5,20 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use zx_ai::{probe_directml_status, ModelHub};
+use zx_ai::{
+    builtin_stylize_prompts, compose_prompt, probe_directml_status,
+    zx_official_palette_constraint_text, ModelHub,
+};
 use zx_core::{
     apply_color_slot_remap, audit_blueprint, composite_checkerboard, composite_on_color,
     compose_blueprints, compute_rmse_psnr, decode_v1_from_file, discover_game_blueprint_dirs,
     encode_v1_to_file, export_timelapse_gif, purify_stickers, render_focus_compare_4x,
     render_rgba, verify_v1, BlueprintProject, ColorSlot, ComposeItem, ComposeOptions,
-    PurifyOptions, TemplateConfig, TemplateKind, TimelapseBg, CANVAS_H, CANVAS_W, MAX_LAYERS,
+    DieCutBorderKind, PurifyOptions, TemplateConfig, TemplateKind, TimelapseBg, CANVAS_H, CANVAS_W,
+    MAX_LAYERS,
 };
 use zx_solver::{enumerate_gpu_devices, ArtisanEngine, QualityPreset, SolveOptions};
-use zx_vision::{BgMode, ComposeConfig, DraftOptions, LayoutMode, LineartStyle};
+use zx_vision::{BgMode, ComposeConfig, DraftOptions, LayoutMode, LineartStyle, SolverMode};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -39,6 +43,18 @@ enum Commands {
         /// 档位：lean (<=150) / artisan (180..280) / master (<=380)
         #[arg(long, default_value = "artisan")]
         preset: String,
+        /// 求解模式：smooth (光滑矢量叠层，默认) / carve (精细几何雕刻)
+        #[arg(long, default_value = "smooth")]
+        mode: String,
+        /// 模切贴纸外描边：none / white / double
+        #[arg(long, default_value = "none")]
+        die_cut: String,
+        /// 双层模切彩白边外层自定义点缀色 PasterId（可选，默认自动挑选）
+        #[arg(long)]
+        die_cut_accent: Option<i32>,
+        /// 同形统一粗描边宽度（像素，默认 3.5，0 为无描边）
+        #[arg(long, default_value_t = 3.5)]
+        outline_width: f32,
         /// 11 套模板之一（transparent / solid / polka_dots / polaroid 等）
         #[arg(long, default_value = "transparent")]
         template: String,
@@ -78,6 +94,8 @@ enum Commands {
         input: PathBuf,
         #[arg(short, long)]
         out: PathBuf,
+        #[arg(long, default_value = "smooth")]
+        mode: String,
         #[arg(long, default_value = "transparent")]
         template: String,
         #[arg(long, default_value = "left")]
@@ -161,6 +179,15 @@ enum Commands {
     },
     /// 探测本机 wgpu (DX12/Vulkan) 显卡、DirectML 与 CPU 核数及游戏蓝图目录
     Devices,
+    /// 列出 3 套豆包/即梦扁平矢量黄金提示词模板（可选附带官方 20 色色卡约束）
+    Prompts {
+        /// 附带《诛仙世界》官方 20 色纯色色卡约束
+        #[arg(long)]
+        with_palette: bool,
+        /// 输出 JSON 格式
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn parse_template(s: &str) -> TemplateKind {
@@ -194,6 +221,21 @@ fn parse_preset(s: &str) -> QualityPreset {
         "lean" => QualityPreset::Lean,
         "master" => QualityPreset::Master,
         _ => QualityPreset::Artisan,
+    }
+}
+
+fn parse_solver_mode(s: &str) -> SolverMode {
+    match s {
+        "carve" | "fine_carve" => SolverMode::FineCarve,
+        _ => SolverMode::SmoothVector,
+    }
+}
+
+fn parse_die_cut(s: &str) -> DieCutBorderKind {
+    match s {
+        "white" => DieCutBorderKind::White,
+        "double" | "double_accent_white" => DieCutBorderKind::DoubleAccentWhite,
+        _ => DieCutBorderKind::None,
     }
 }
 
@@ -260,9 +302,32 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
 
+        Commands::Prompts { with_palette, json } => {
+            let templates = builtin_stylize_prompts();
+            if json {
+                let out = serde_json::json!({
+                    "prompts": templates,
+                    "palette_constraint": zx_official_palette_constraint_text(),
+                });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                for (i, t) in templates.iter().enumerate() {
+                    println!(
+                        "=== [{}] {} ({}) | {} ===",
+                        i + 1,
+                        t.title,
+                        t.id,
+                        t.target_layers
+                    );
+                    println!("{}\n", compose_prompt(&t.prompt, with_palette));
+                }
+            }
+        }
+
         Commands::Draft {
             input,
             out,
+            mode,
             template,
             layout,
             right_margin,
@@ -284,6 +349,7 @@ fn main() -> Result<()> {
                     ..Default::default()
                 },
                 lineart_style: parse_lineart(&lineart),
+                solver_mode: parse_solver_mode(&mode),
                 skin_pink_alpha: skin_glaze.clamp(0, 45),
                 soft_gradient,
                 template_kind: tpl_kind,
@@ -315,6 +381,10 @@ fn main() -> Result<()> {
             input,
             out,
             preset,
+            mode,
+            die_cut,
+            die_cut_accent,
+            outline_width,
             template,
             bg,
             layout,
@@ -334,13 +404,15 @@ fn main() -> Result<()> {
             let tpl_kind = parse_template(&template);
             let lineart_style = parse_lineart(&lineart);
             let preset_enum = parse_preset(&preset);
+            let solver_mode = parse_solver_mode(&mode);
+            let die_cut_border = parse_die_cut(&die_cut);
             let hub = default_model_hub();
 
             let engine = ArtisanEngine::new(cpu_only);
             let gpu_info = engine.gpu_info().clone();
             println!(
-                "[诛仙绘境] 加速引擎: {} ({}) | preset={:?} template={:?}",
-                gpu_info.backend, gpu_info.name, preset_enum, tpl_kind
+                "[诛仙绘境] 加速引擎: {} ({}) | mode={:?} die_cut={:?} outline={:.1}px preset={:?} template={:?}",
+                gpu_info.backend, gpu_info.name, solver_mode, die_cut_border, outline_width, preset_enum, tpl_kind
             );
 
             let draft_opts = DraftOptions {
@@ -351,6 +423,7 @@ fn main() -> Result<()> {
                     ..Default::default()
                 },
                 lineart_style,
+                solver_mode,
                 skin_pink_alpha: skin_glaze.clamp(0, 45),
                 soft_gradient,
                 template_kind: tpl_kind,
@@ -369,6 +442,10 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|| "zx_blueprint".into());
             let solve_opts = SolveOptions {
                 preset: preset_enum,
+                solver_mode,
+                die_cut_border,
+                die_cut_accent_paster_id: die_cut_accent,
+                outline_width: outline_width.clamp(0.0, 8.0),
                 max_layers: max_layers.clamp(1, MAX_LAYERS),
                 template_kind: tpl_kind,
                 template_cfg: draft_opts.template_cfg.clone(),

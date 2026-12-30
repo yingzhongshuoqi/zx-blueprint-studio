@@ -35,6 +35,22 @@ impl Default for LineartStyle {
     }
 }
 
+/// 求解器架构模式：
+/// - `SmoothVector`（默认推荐）：光滑矢量叠层，按连通纯色块中轴最大内切平滑覆盖 + 同形放大统一粗描边 + 达标即停零废层！
+/// - `FineCarve`：精细几何雕刻，适合复杂折纸/多面体/写实图的高密细节精雕。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SolverMode {
+    SmoothVector,
+    FineCarve,
+}
+
+impl Default for SolverMode {
+    fn default() -> Self {
+        Self::SmoothVector
+    }
+}
+
 /// Stage 1 色稿编译选项（保持严格向后兼容）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DraftOptions {
@@ -42,6 +58,9 @@ pub struct DraftOptions {
     pub compose: ComposeConfig,
     #[serde(default)]
     pub lineart_style: LineartStyle,
+    /// 求解模式（默认 `SmoothVector` 光滑矢量叠层，启用形态学圆润平滑与极净色面收敛）
+    #[serde(default)]
+    pub solver_mode: SolverMode,
     /// 白言言肤色罩色配方中樱粉透明度（默认 `28`，范围 `0..=45`）
     #[serde(default = "default_skin_pink_alpha")]
     pub skin_pink_alpha: i32,
@@ -70,6 +89,7 @@ impl Default for DraftOptions {
         Self {
             compose: ComposeConfig::default(),
             lineart_style: LineartStyle::Auto,
+            solver_mode: SolverMode::SmoothVector,
             skin_pink_alpha: 28,
             soft_gradient: false,
             template_kind: TemplateKind::Transparent,
@@ -532,6 +552,7 @@ fn build_canonical_recipes(
     // 1. 统计前景真实 20 色分布，过滤画面中不存在的“跨边泥色与幻影绿色”
     //    （烟灰 18 / 古金 14 / 灰绿 5 / 嫩绿 6 / 翠青 7 / 草绿 8 / 墨绿 9 必须真实占比 >= 5.5% 才放行！）
     let mut pal_cnt = [0usize; 20];
+    let mut true_magenta_cnt = 0usize;
     let mut fg_total = 0usize;
     for (i, &rgb) in flat_rgb.iter().enumerate().step_by(4) {
         if fg_mask[i] < 128 || lineart_mask[i] >= 120 {
@@ -539,8 +560,19 @@ fn build_canonical_recipes(
         }
         fg_total += 1;
         pal_cnt[find_nearest_palette_idx(rgb)] += 1;
+        let r = rgb[0] as i32;
+        let g = rgb[1] as i32;
+        let b = rgb[2] as i32;
+        if r >= 145 && b >= 125 && (r - g) >= 48 && (b - g) >= 24 {
+            true_magenta_cnt += 1;
+        }
     }
     let allowed_single = |k: usize| -> bool {
+        // 过滤画面中不存在的“跨边泥色、幻影绿与误吸玫红”：
+        // 玫红(1)必须存在真实冷紫红/品红像素 >= 2.5%（杜绝暖樱粉/褐影误吸出突兀玫红条！）；其余保护色须 >= 5.5%！
+        if k == 1 {
+            return (true_magenta_cnt as f64 / fg_total.max(1) as f64) >= 0.025;
+        }
         let is_guarded = matches!(k, 5 | 6 | 7 | 8 | 9 | 14 | 18);
         if !is_guarded {
             return true;
@@ -716,9 +748,21 @@ fn build_canonical_recipes(
     clusters.truncate(96);
 
     // 带权凝聚合并：ΔE 阈值随 color_unify 调节（默认 0.75 → ΔE ≈ 23.5）
+    let is_vivid_yellow_rgb = |c: [u8; 3]| -> bool {
+        let r = c[0] as i32;
+        let g = c[1] as i32;
+        let b = c[2] as i32;
+        r >= 175 && g >= 135 && b <= 125 && (r - b) >= 55 && (g - b) >= 35
+    };
+    let is_vivid_red_rgb = |c: [u8; 3]| -> bool {
+        let r = c[0] as i32;
+        let g = c[1] as i32;
+        let b = c[2] as i32;
+        r >= 140 && (r - g) >= 54 && (r - b) >= 50 && g <= 130 && b <= 130
+    };
     let merge_de = 13.0 + 14.0 * color_unify.clamp(0.0, 1.0);
     let merge_de2 = merge_de * merge_de;
-    let max_extra_clusters = 7usize;
+    let max_extra_clusters = 9usize;
 
     loop {
         if clusters.len() <= 1 {
@@ -735,6 +779,8 @@ fn build_canonical_recipes(
             ];
             let i_blue = is_royal_blue_rgb(ri_u8);
             let i_vio = is_violet_magenta_rgb(ri_u8);
+            let i_yel = is_vivid_yellow_rgb(ri_u8);
+            let i_red = is_vivid_red_rgb(ri_u8);
             for j in (i + 1)..clusters.len() {
                 let rj_u8 = [
                     clusters[j].rgb[0].round().clamp(0.0, 255.0) as u8,
@@ -743,8 +789,10 @@ fn build_canonical_recipes(
                 ];
                 let j_blue = is_royal_blue_rgb(rj_u8);
                 let j_vio = is_violet_magenta_rgb(rj_u8);
-                // 皇家蓝/钴蓝礼帽严禁与紫罗兰/玫红饰条合并！
-                if (i_blue && j_vio) || (i_vio && j_blue) {
+                let j_yel = is_vivid_yellow_rgb(rj_u8);
+                let j_red = is_vivid_red_rgb(rj_u8);
+                // 皇家蓝/钴蓝礼帽严禁与紫罗兰/玫红饰条合并；明黄/金冠与鲜红虹膜严禁与其他色簇合并！
+                if (i_blue && j_vio) || (i_vio && j_blue) || (i_yel != j_yel) || (i_red != j_red) {
                     continue;
                 }
                 let d2 = lab_dist_sq(clusters[i].lab, clusters[j].lab);
@@ -819,6 +867,58 @@ fn build_canonical_recipes(
             }
             continue;
         }
+        // 明黄/金饰（如皇冠、金袖口、金星星）：强制锁定纯净 100% 不透明明黄（364337）或橙黄（364339），严禁被樱粉吞并！
+        if is_vivid_yellow_rgb(target_u8) {
+            let y_idx = if (target_u8[0] as i32 - target_u8[1] as i32) > 58 { 15usize } else { 13usize };
+            if !recipes.iter().any(|r| r.glaze_idx.is_none() && r.base_idx == y_idx) {
+                recipes.push(ColorRecipe {
+                    id: format!("canon_single_{}", PALETTE_IDS[y_idx]),
+                    name: format!("纯净{}", PALETTE_NAMES[y_idx]),
+                    base_idx: y_idx,
+                    glaze_idx: None,
+                    glaze_alpha: 100,
+                    rgb: PALETTE_RGB[y_idx],
+                    is_shared_skin_glaze: false,
+                });
+            }
+            continue;
+        }
+        // 鲜红/绯红（如猫耳图宝石红瞳）：强制锁定纯净朱红（364326）或绯红（364327），绝不被樱粉或栗褐吞并！
+        if is_vivid_red_rgb(target_u8) {
+            let r_idx = if target_u8[0] >= 200 { 2usize } else { 3usize };
+            if !recipes.iter().any(|r| r.glaze_idx.is_none() && r.base_idx == r_idx) {
+                recipes.push(ColorRecipe {
+                    id: format!("canon_single_{}", PALETTE_IDS[r_idx]),
+                    name: format!("纯净{}", PALETTE_NAMES[r_idx]),
+                    base_idx: r_idx,
+                    glaze_idx: None,
+                    glaze_alpha: 100,
+                    rgb: PALETTE_RGB[r_idx],
+                    is_shared_skin_glaze: false,
+                });
+            }
+            continue;
+        }
+        // 柔和樱粉（如猫耳图背后粉白爱心、粉模切边、猫耳内粉）：强制锁定 100% 不透明纯净樱粉(354530)，绝不拆成杂乱双层混色！
+        if target_u8[0] >= 208
+            && (target_u8[0] as i32 - target_u8[1] as i32) >= 24
+            && (target_u8[0] as i32 - target_u8[2] as i32) >= 20
+            && target_u8[1] >= 135
+            && target_u8[2] >= 135
+        {
+            if !recipes.iter().any(|r| r.glaze_idx.is_none() && r.base_idx == 0) {
+                recipes.push(ColorRecipe {
+                    id: format!("canon_single_{}", PALETTE_IDS[0]),
+                    name: format!("纯净{}", PALETTE_NAMES[0]),
+                    base_idx: 0,
+                    glaze_idx: None,
+                    glaze_alpha: 100,
+                    rgb: PALETTE_RGB[0],
+                    is_shared_skin_glaze: false,
+                });
+            }
+            continue;
+        }
 
         // 若已经极接近已有规范配方，直接并入不新增冗余色
         if recipes
@@ -844,11 +944,13 @@ fn build_canonical_recipes(
 
         // 2) 最优洁净双层混色：
         //    - 高亮冷发影（L* >= 62 且偏冷蓝 b* <= -2）：优先「象牙白 364341 + 藏蓝 364335@18..38%」纯净冰蓝发影，严防荧光薄荷绿偏色！
+        //    - 鲜艳纯色（明黄/朱红/橙黄等，单色误差 best_s_d2 < 210）：直接用 1 层 100% 不透明纯色，绝不画蛇添足叠半透明！
         //    - 深色主衣帽（L* < 45）：强偏好 1 层 100% 不透明纯色（仅在真紫/品红等巨大色差 ΔE > 15.5 时才启用 2 层）！
         let is_cool_hair_shadow = target_lab[0] >= 62.0 && target_lab[2] <= -2.0 && target_lab[1] <= 8.0;
         let is_dark_region = target_lab[0] < 45.0;
+        let is_vivid_single = !is_cool_hair_shadow && best_s_d2 < 210.0;
         let mut best_m: Option<(usize, usize, i32, [u8; 3], f32)> = None;
-        if best_s_d2 > 125.0 {
+        if best_s_d2 > 125.0 && !is_vivid_single {
             if is_cool_hair_shadow {
                 for &a2 in &[16i32, 22, 28, 36] {
                     let mix = blend_rgb_over(PALETTE_RGB[17], PALETTE_RGB[11], a2);
@@ -951,21 +1053,32 @@ fn classify_region_slot(
     let rcx = 0.5 * (bbox[0] + bbox[2]) as f32;
     let rcy = 0.5 * (bbox[1] + bbox[3]) as f32;
 
+    if is_skin_glaze {
+        return ColorSlot::Skin;
+    }
+
     if let Some(f) = face {
+        let bw = bbox[2].saturating_sub(bbox[0]);
+        let bh = bbox[3].saturating_sub(bbox[1]);
         for eb in [f.left_eye, f.right_eye].into_iter().flatten() {
-            if rcx >= eb[0] as f32 && rcx <= eb[2] as f32 && rcy >= eb[1] as f32 && rcy <= eb[3] as f32 {
+            let ew = eb[2].saturating_sub(eb[0]).max(1);
+            let eh = eb[3].saturating_sub(eb[1]).max(1);
+            // 仅当区域本身紧致落于单眼框内（绝不把跨脸大白发 226k px、整张脸肤色或外描边框误判为 Eyes！）
+            if rcx >= eb[0] as f32
+                && rcx <= eb[2] as f32
+                && rcy >= eb[1] as f32
+                && rcy <= eb[3] as f32
+                && bw <= (ew as f32 * 1.15) as u32
+                && bh <= (eh as f32 * 1.15) as u32
+            {
                 return ColorSlot::Eyes;
             }
         }
         let [fx0, fy0, fx1, fy1] = f.face_box;
         let in_face = rcx >= fx0 as f32 && rcx <= fx1 as f32 && rcy >= fy0 as f32 && rcy <= fy1 as f32;
-        if in_face && (is_skin_glaze || (lum >= 165.0 && r >= b + 3.0 && sat <= 85.0)) {
+        if in_face && lum >= 165.0 && r >= b + 3.0 && sat <= 85.0 {
             return if lum < 215.0 { ColorSlot::SkinShadow } else { ColorSlot::Skin };
         }
-    }
-
-    if is_skin_glaze {
-        return ColorSlot::Skin;
     }
 
     let fg_h = (fg_bbox[3].saturating_sub(fg_bbox[1])).max(1) as f32;
@@ -1042,7 +1155,12 @@ pub fn compile_cel_draft_with_unify(
         determine_lineart_paster_id(opts.lineart_style, &matting.canvas_rgba, &matting.fg_mask, &lineart_mask);
     let lineart_idx = paster_id_to_index(lineart_pid).unwrap_or(19);
 
-    // 5. 激进规范色板收拢（6~10 组极净和谐规范配方！）
+    // 5. 激进规范色板收拢（SmoothVector 模式下收拢更极致干净，彻底根绝杂色碎片！）
+    let eff_unify = if opts.solver_mode == SolverMode::SmoothVector {
+        color_unify.max(0.80)
+    } else {
+        color_unify
+    };
     let (recipes, lineart_rec_idx, skin_rec_idx, skin_glaze_c2) = build_canonical_recipes(
         &flat_rgb,
         &matting.fg_mask,
@@ -1050,16 +1168,64 @@ pub fn compile_cel_draft_with_unify(
         face.as_ref(),
         lineart_idx,
         opts.skin_pink_alpha,
-        color_unify,
+        eff_unify,
     );
+    // 6. 逐像素映射至唯一规范配方：
+    //    - 细暗线稿（lineart_mask >= 120）归入 lineart_rec_idx；
+    //    - 与线稿同色但非细线的大块实面（如藏蓝外套/礼帽/手套/大眼珠）归入独立的实色配方，
+    //      彻底防止细发丝描边把头发、帽子和外套粘连成一个巨型空心环！
+    let mut recipes = recipes;
+    let solid_lineart_rec_idx = if let Some(pos) = recipes
+        .iter()
+        .enumerate()
+        .position(|(ri, r)| ri != lineart_rec_idx && r.glaze_idx.is_none() && r.base_idx == lineart_idx)
+    {
+        pos
+    } else {
+        let idx = recipes.len();
+        recipes.push(ColorRecipe {
+            id: format!("canon_solid_{}", PALETTE_IDS[lineart_idx]),
+            name: format!("纯净{}（实面）", PALETTE_NAMES[lineart_idx]),
+            base_idx: lineart_idx,
+            glaze_idx: None,
+            glaze_alpha: 100,
+            rgb: PALETTE_RGB[lineart_idx],
+            is_shared_skin_glaze: false,
+        });
+        idx
+    };
     let recipe_labs: Vec<[f32; 3]> = recipes.iter().map(|r| rgb_to_lab(r.rgb)).collect();
     let fbox = face.as_ref().map(|f| f.face_box);
 
-    // 6. 逐像素映射至唯一规范配方（线稿与嘴部微笑严格保留，皇家蓝锁定藏蓝不漂紫，脸部肤色锁定唯一肤色！）
     let navy_rec_idx = recipes
         .iter()
-        .position(|r| r.glaze_idx.is_none() && r.base_idx == 11);
+        .enumerate()
+        .position(|(ri, r)| ri != lineart_rec_idx && r.glaze_idx.is_none() && r.base_idx == 11)
+        .unwrap_or(solid_lineart_rec_idx);
+    let yellow_rec_idx = recipes
+        .iter()
+        .enumerate()
+        .position(|(ri, r)| ri != lineart_rec_idx && r.glaze_idx.is_none() && (r.base_idx == 13 || r.base_idx == 15));
+    let red_rec_idx = recipes
+        .iter()
+        .enumerate()
+        .position(|(ri, r)| ri != lineart_rec_idx && r.glaze_idx.is_none() && (r.base_idx == 2 || r.base_idx == 3));
+    let pink_rec_idx = recipes
+        .iter()
+        .enumerate()
+        .position(|(ri, r)| ri != lineart_rec_idx && r.glaze_idx.is_none() && r.base_idx == 0);
     let mbox = face.as_ref().and_then(|f| f.mouth_box);
+    // 脸+脖颈+锁骨扩展区：让整张脸和脖颈亮肤 100% 统一归入唯一 skin_rec_idx（白言言铁律）！
+    let face_neck_box = fbox.map(|[fx0, fy0, fx1, fy1]| {
+        let fw = fx1.saturating_sub(fx0);
+        let fh = fy1.saturating_sub(fy0);
+        [
+            fx0.saturating_sub(fw / 8),
+            fy0,
+            (fx1 + fw / 8).min(CANVAS_W),
+            (fy1 + (fh * 85) / 100).min(CANVAS_H),
+        ]
+    });
     let pixel_recipe: Vec<i32> = (0..n)
         .into_par_iter()
         .map(|i| {
@@ -1088,36 +1254,65 @@ pub fn compile_cel_draft_with_unify(
             let rgb = flat_rgb[i];
             let lab = rgb_to_lab(rgb);
 
-            // 皇家蓝/钴蓝像素（如蓝帽、深蓝外套）强制锁定藏蓝，严禁误吸亮紫红/玫红！
+            // 皇家蓝/钴蓝像素（如蓝帽、深蓝外套）强制锁定纯净藏蓝实面，严禁误吸亮紫红或粘连细线稿！
             if is_royal_blue_rgb(rgb) {
-                if let Some(nri) = navy_rec_idx {
-                    return nri as i32;
+                return navy_rec_idx as i32;
+            }
+            // 明黄金饰像素（如皇冠、金袖口锯齿、黄五角星）锁定纯净明黄实面，绝不误吸樱粉！
+            if let Some(yri) = yellow_rec_idx {
+                let rr = rgb[0] as i32;
+                let gg = rgb[1] as i32;
+                let bb = rgb[2] as i32;
+                if rr >= 175 && gg >= 135 && bb <= 125 && (rr - bb) >= 55 && (gg - bb) >= 35 {
+                    return yri as i32;
+                }
+            }
+            // 鲜红宝石瞳像素锁定纯净朱红/绯红，绝不与栗褐或樱粉混淆！
+            if let Some(rri) = red_rec_idx {
+                let rr = rgb[0] as i32;
+                let gg = rgb[1] as i32;
+                let bb = rgb[2] as i32;
+                if rr >= 140 && (rr - gg) >= 54 && (rr - bb) >= 50 && gg <= 130 && bb <= 130 {
+                    return rri as i32;
                 }
             }
 
-            // 脸部净肤色强制收拢至唯一 1 组肤色配方，杜绝多档杂肤补丁！
-            if let Some([fx0, fy0, fx1, fy1]) = fbox {
-                if x >= fx0 && x < fx1 && y >= fy0 && y < fy1 {
+            // 脸部与脖颈净肤色强制收拢至唯一 1 组肤色配方；下巴脖颈粉影锁定纯净樱粉！
+            if let Some([nx0, ny0, nx1, ny1]) = face_neck_box {
+                if x >= nx0 && x < nx1 && y >= ny0 && y < ny1 {
                     let r = rgb[0] as f32;
                     let g = rgb[1] as f32;
                     let b = rgb[2] as f32;
                     let lum = 0.299 * r + 0.587 * g + 0.114 * b;
                     let sat = r.max(g).max(b) - r.min(g).min(b);
-                    if lum >= 190.0 && r >= b + 2.0 && sat <= 60.0 && thin_ridge_mask[i] < 32 {
+                    let in_face_core = fbox
+                        .map(|[fx0, fy0, fx1, fy1]| x >= fx0 && x < fx1 && y >= fy0 && y < fy1)
+                        .unwrap_or(false);
+                    // 下巴脖颈明显粉影（如猫耳图脖影）：干净映射到纯净樱粉，不破坏脸颊奶油肤色
+                    if !in_face_core && r >= 205.0 && (r - g) >= 26.0 && (r - b) >= 20.0 && lum >= 165.0 && lum <= 228.0 {
+                        if let Some(pri) = pink_rec_idx {
+                            return pri as i32;
+                        }
+                    }
+                    if lum >= 198.0 && r >= b + 2.0 && (r - g) < 28.0 && sat <= 56.0 && thin_ridge_mask[i] < 32 {
                         return skin_rec_idx as i32;
                     }
                 }
             }
 
-            let mut best_r = 0usize;
+            let mut best_r = solid_lineart_rec_idx;
             let mut best_d = f32::MAX;
             for (ri, &rlab) in recipe_labs.iter().enumerate() {
-                // 脸外区域避免误吸肤色共享配方
+                // 非线稿像素绝不归入 lineart_rec_idx，彻底与细描边拓扑解耦！
+                if ri == lineart_rec_idx {
+                    continue;
+                }
+                // 脸+脖颈以外区域避免误吸肤色共享配方
                 if ri == skin_rec_idx && recipes[ri].is_shared_skin_glaze {
-                    let in_f = fbox
-                        .map(|[fx0, fy0, fx1, fy1]| x >= fx0 && x < fx1 && y >= fy0 && y < fy1)
+                    let in_fn = face_neck_box
+                        .map(|[nx0, ny0, nx1, ny1]| x >= nx0 && x < nx1 && y >= ny0 && y < ny1)
                         .unwrap_or(false);
-                    if !in_f {
+                    if !in_fn {
                         continue;
                     }
                 }
@@ -1130,6 +1325,84 @@ pub fn compile_cel_draft_with_unify(
             best_r as i32
         })
         .collect();
+
+    // 6.5 SmoothVector 形态学圆润平滑（2 轮 5×5 众数滤除 1~3px 锯齿毛刺，严守线稿与眼/嘴细节！）
+    let pixel_recipe: Vec<i32> = if opts.solver_mode == SolverMode::SmoothVector {
+        let mut cur = pixel_recipe;
+        let eye_boxes: Vec<[u32; 4]> = face
+            .as_ref()
+            .map(|f| [f.left_eye, f.right_eye].into_iter().flatten().collect())
+            .unwrap_or_default();
+        let n_rec = recipes.len().max(1);
+        for _pass in 0..2 {
+            let next: Vec<i32> = (0..h)
+                .into_par_iter()
+                .flat_map_iter(|y| {
+                    let mut row = Vec::with_capacity(w);
+                    let mut counts = vec![0u16; n_rec];
+                    for x in 0..w {
+                        let idx = y * w + x;
+                        let r0 = cur[idx];
+                        if r0 < 0 || r0 as usize == lineart_rec_idx || lineart_mask[idx] >= 115 {
+                            row.push(r0);
+                            continue;
+                        }
+                        // 保护金冠锯齿、金袖口折线、明黄五角星尖角不被 5x5 众数磨圆！
+                        if yellow_rec_idx == Some(r0 as usize) {
+                            row.push(r0);
+                            continue;
+                        }
+                        let xu = x as u32;
+                        let yu = y as u32;
+                        let in_detail = eye_boxes
+                            .iter()
+                            .any(|&[x0, y0, x1, y1]| xu >= x0 && xu < x1 && yu >= y0 && yu < y1)
+                            || mbox
+                                .map(|[x0, y0, x1, y1]| xu >= x0 && xu < x1 && yu >= y0 && yu < y1)
+                                .unwrap_or(false);
+                        if in_detail {
+                            row.push(r0);
+                            continue;
+                        }
+                        counts.fill(0);
+                        let mut valid = 0u16;
+                        let y0 = y.saturating_sub(2);
+                        let y1 = (y + 2).min(h - 1);
+                        let x0 = x.saturating_sub(2);
+                        let x1 = (x + 2).min(w - 1);
+                        for yy in y0..=y1 {
+                            let ro = yy * w;
+                            for xx in x0..=x1 {
+                                let v = cur[ro + xx];
+                                if v >= 0 && (v as usize) < n_rec && (v as usize) != lineart_rec_idx {
+                                    counts[v as usize] += 1;
+                                    valid += 1;
+                                }
+                            }
+                        }
+                        let mut best_v = r0 as usize;
+                        let mut best_c = counts[best_v];
+                        for (ri, &c) in counts.iter().enumerate() {
+                            if c > best_c {
+                                best_c = c;
+                                best_v = ri;
+                            }
+                        }
+                        if valid >= 9 && best_c * 2 >= valid + 2 {
+                            row.push(best_v as i32);
+                        } else {
+                            row.push(r0);
+                        }
+                    }
+                    row
+                })
+                .collect();
+            cur = next;
+        }
+        cur
+    } else {
+        pixel_recipe
+    };
 
     // 7. 连通域切分 + 小碎斑吸收（`< 36 px²` 非线稿碎斑并入主邻域）
     let mut label_map = vec![-1i32; n];
@@ -1243,6 +1516,7 @@ pub fn compile_cel_draft_with_unify(
 
     let n_regions = final_recipe.len();
     let mut areas = vec![0usize; n_regions];
+    let mut la_counts = vec![0usize; n_regions];
     let mut bboxes = vec![[CANVAS_W, CANVAS_H, 0u32, 0u32]; n_regions];
     let mut rgb_sums = vec![[0u64; 3]; n_regions];
 
@@ -1255,6 +1529,9 @@ pub fn compile_cel_draft_with_unify(
             }
             let r = rid as usize;
             areas[r] += 1;
+            if lineart_mask[idx] >= 110 {
+                la_counts[r] += 1;
+            }
             let bb = &mut bboxes[r];
             let xu = x as u32;
             let yu = y as u32;
@@ -1282,7 +1559,11 @@ pub fn compile_cel_draft_with_unify(
         let rec_idx = final_recipe[r];
         let rec = &recipes[rec_idx];
         let bb = bboxes[r];
-        let is_lineart = opts.lineart_style != LineartStyle::None && rec_idx == lineart_rec_idx;
+        // 严禁把与线稿同色的大块深色衣帽/大眼珠误判为线稿：仅当区域绝大多数像素确属细暗线稿脊（>=55%）且非超大实面时才标记 is_lineart！
+        let is_lineart = opts.lineart_style != LineartStyle::None
+            && rec_idx == lineart_rec_idx
+            && la_counts[r] * 100 >= area * 55
+            && area < 28_000;
 
         let slot = classify_region_slot(
             avg_rgb,
@@ -1316,6 +1597,22 @@ pub fn compile_cel_draft_with_unify(
         });
     }
 
+    // 若为保留背景海报模式，找出最大贴边背景块的规范色，将其同步用于画布留白区（彻底消除 16:9→4:3 上下横杠色差！）
+    let mut final_bg_rgb = matting.bg_rgb;
+    if opts.compose.bg_mode == BgMode::Keep {
+        let mut best_bg_area = 0usize;
+        for reg in &regions {
+            let touches = (reg.bbox[0] <= matting.fg_bbox[0] + 3) as u8
+                + (reg.bbox[1] <= matting.fg_bbox[1] + 3) as u8
+                + (reg.bbox[2] + 3 >= matting.fg_bbox[2]) as u8
+                + (reg.bbox[3] + 3 >= matting.fg_bbox[3]) as u8;
+            if !reg.is_lineart && touches >= 2 && reg.area > best_bg_area && reg.area >= 120_000 {
+                best_bg_area = reg.area;
+                final_bg_rgb = recipes[reg.recipe_idx].rgb;
+            }
+        }
+    }
+
     // 生成极净统一规范赛璐璐预审图 cel_preview_rgba
     let mut cel_preview_buf = vec![0u8; n * 4];
     cel_preview_buf
@@ -1333,9 +1630,9 @@ pub fn compile_cel_draft_with_unify(
                     row[o + 2] = rec.rgb[2];
                     row[o + 3] = 255;
                 } else {
-                    row[o] = matting.bg_rgb[0];
-                    row[o + 1] = matting.bg_rgb[1];
-                    row[o + 2] = matting.bg_rgb[2];
+                    row[o] = final_bg_rgb[0];
+                    row[o + 1] = final_bg_rgb[1];
+                    row[o + 2] = final_bg_rgb[2];
                     row[o + 3] = if opts.compose.bg_mode == BgMode::Keep { 255 } else { 0 };
                 }
             }
@@ -1377,7 +1674,7 @@ pub fn compile_cel_draft_with_unify(
         cel_preview_rgba,
         fg_mask: matting.fg_mask,
         fg_bbox: matting.fg_bbox,
-        bg_rgb: matting.bg_rgb,
+        bg_rgb: final_bg_rgb,
         matting_method: matting.method,
         label_map,
         regions,

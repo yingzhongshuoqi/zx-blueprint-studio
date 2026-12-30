@@ -112,11 +112,19 @@
     comp: { preset: 'left', tx: 0, ty: 0, scale: 1.0, rot: 0 },
 
     // Draft & generation options
+    solverMode: 'smooth', // smooth | carve
+    dieCutBorder: 'none', // none | white | double_accent_white
+    outlineWidth: 3.5,
     lineart: 'auto',
     skinGlazeAlpha: 28,
     softGradient: false,
     preset: 'artisan',
     template: 'transparent',
+
+    // Stylize assistant state
+    stylizePrompts: [],
+    stylizePaletteHint: '配色严格限制在《诛仙世界》官方 20 色纯色色卡内（象牙白、炭黑、烟灰、樱粉、玫红、朱红、绯红、栗褐、藏蓝、碧青、米黄、明黄、古金、橙黄、焦橙、翠青、草绿、墨绿、嫩绿、灰绿），禁止任何渐层与杂色。',
+    stylizedResultDataUrl: null,
 
     // Active blueprint project
     project: {
@@ -832,7 +840,11 @@
 
   function syncAfterProjectChange(resetReplay = true) {
     const n = state.project.stickers.length;
-    $('layerCountStatus').textContent = `${n} / 400 层`;
+    const saved = Math.max(0, 400 - n);
+    $('layerCountStatus').textContent = n > 0 ? `${n} / 400 层 · 零废层（已省 ${saved} 层）` : '0 / 400 层';
+    if (n > 0) {
+      $('budgetBadge').textContent = `实占 ${n}/400 · 省 ${saved} 层`;
+    }
     $('btnExportInfo').disabled = n === 0;
     $('btnExportGif').disabled = n === 0;
     $('replaySlider').max = String(n);
@@ -1017,6 +1029,9 @@
         body: JSON.stringify({
           image_base64: composed,
           template: state.template,
+          solver_mode: state.solverMode,
+          die_cut_border: state.dieCutBorder,
+          outline_width: state.outlineWidth,
           lineart_mode: state.lineart,
           skin_glaze_alpha: state.skinGlazeAlpha,
           soft_gradient: state.softGradient,
@@ -1048,6 +1063,9 @@
           image_base64: composed,
           template: state.template,
           preset: state.preset,
+          solver_mode: state.solverMode,
+          die_cut_border: state.dieCutBorder,
+          outline_width: state.outlineWidth,
           lineart_mode: state.lineart,
           skin_glaze_alpha: state.skinGlazeAlpha,
           soft_gradient: state.softGradient,
@@ -1560,6 +1578,22 @@
     });
 
     // Artisan controls
+    $('solverModeGroup').addEventListener('click', (e) => {
+      const c = e.target.closest('.choice-card');
+      if (!c) return;
+      state.solverMode = c.dataset.solver;
+      $('solverModeGroup').querySelectorAll('.choice-card').forEach((x) => x.classList.toggle('active', x === c));
+    });
+    $('dieCutGroup').addEventListener('click', (e) => {
+      const b = e.target.closest('.seg-btn');
+      if (!b) return;
+      state.dieCutBorder = b.dataset.diecut;
+      $('dieCutGroup').querySelectorAll('.seg-btn').forEach((x) => x.classList.toggle('active', x === b));
+    });
+    $('rngOutlineW').addEventListener('input', () => {
+      state.outlineWidth = Number($('rngOutlineW').value);
+      $('lblOutlineW').textContent = `${state.outlineWidth.toFixed(1)} px`;
+    });
     $('lineartGroup').addEventListener('click', (e) => {
       const b = e.target.closest('.seg-btn');
       if (!b) return;
@@ -1812,6 +1846,191 @@
         }
         toast('画师策划单已生成并自动应用！');
       } catch (err) { toast(`VLM 策划失败：${err.message}`); }
+    });
+
+    // Stylize Assistant (Doubao Copy + Direct API Img2Img)
+    const FALLBACK_PROMPTS = [
+      {
+        id: 'flat_vector_img2img',
+        title: '扁平矢量贴纸风 · 图生图专用',
+        badge: '默认推荐 · 80~160层',
+        description: '大色块平涂、圆润几何化发丝、均匀深色粗描边 + 白色外贴纸边，最适合任意复杂角色立绘转底图。',
+        prompt: '把这张图中的角色重绘为极简Q版扁平矢量贴纸风。保留角色的核心发色、帽子和服装特征，但将所有细节高度几何化简化：头发合并为圆润的大色块，去掉细碎发丝、复杂花纹和金属光影。采用纯色平涂，严格禁止任何颜色渐变、厚涂笔触和模糊阴影，暗部只用极少的硬边缘纯色块表现。全身使用粗细均匀、闭合清晰的深色粗描边，角色外围加一圈完整的白色粗贴纸描边。纯浅蓝色背景，可点缀少量星星、圆形等简单纯色几何装饰。',
+      },
+      {
+        id: 'ultra_lean_chibi',
+        title: '极低层数萌系版 · ≤5主色',
+        badge: '极致省层 · 50~110层',
+        description: '不超过 5 种主色、无阴影无渐变、圆润几何五官，轻松做到百层以内零废层。',
+        prompt: '极简日系Q版卡通头像，扁平矢量平涂风格，粗细一致的清晰粗线条。画面完全由大面积纯色色块拼接组成，无阴影、无渐变、无高光纹理。五官和发型极度简化为圆润的几何形状，整体配色克制统一（不超过 5 种主色），主体外围带一圈纯色粗描边。背景为极简浅蓝色块搭配少量圆形、星形等基础几何贴纸元素，干净利落，无任何文字。',
+      },
+      {
+        id: 'diecut_badge',
+        title: '精致模切徽章版 · 双层彩白粗边',
+        badge: '卡比/徽章风 · 90~160层',
+        description: '醒目双层粗描边（内白外彩）、明快硬边二分，像可直接印刷的模切卡通徽章。',
+        prompt: '日系可爱Q版模切贴纸插画，扁平矢量设计，粗黑轮廓线清晰闭合，外围带有醒目的双层粗描边（内白外彩）。角色采用大色块纯色平涂，仅保留极简的硬边二分阴影，拒绝一切渐变、水彩、厚涂和写实反光。服装装饰与头发高度概括，线条圆润好概括。画面居中构图，背景为纯色几何色块与简约云朵、爱心、星星图形组合，整体像一套可直接印刷的卡通徽章贴纸，色彩明快统一。',
+      },
+    ];
+
+    const IMG2IMG_DEFAULTS = {
+      openai_images: { base: 'https://api.openai.com/v1', model: 'gpt-image-1' },
+      gemini_image: { base: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-2.5-flash-image' },
+      silicon_flow: { base: 'https://api.siliconflow.cn/v1', model: 'Kwai-Kolors/Kolors' },
+      doubao_ark: { base: 'https://ark.cn-beijing.volces.com/api/v3', model: 'doubao-seededit-3-0-i2i-250628' },
+      custom: { base: '', model: '' },
+    };
+
+    function composePromptText(base) {
+      return $('chkStylizePalette').checked ? `${base}\n\n${state.stylizePaletteHint}` : base;
+    }
+
+    function renderStylizePromptCards() {
+      const list = state.stylizePrompts.length ? state.stylizePrompts : FALLBACK_PROMPTS;
+      const box = $('stylizePromptCards');
+      box.innerHTML = '';
+      list.forEach((item, idx) => {
+        const fullText = composePromptText(item.prompt);
+        const card = document.createElement('div');
+        card.className = `prompt-card${idx === 0 ? ' featured' : ''}`;
+        card.innerHTML = `
+          <span class="tier-badge">${item.badge || item.target_layers || '黄金模板'}</span>
+          <div style="font-weight:700; font-size:13.5px; color:var(--text);">${item.title}</div>
+          <div style="font-size:11px; color:var(--text-3);">${item.description || ''}</div>
+          <div class="prompt-preview">${fullText.replace(/</g, '&lt;')}</div>
+          <button type="button" class="btn ${idx === 0 ? 'btn-gold' : 'btn-jade'} btn-block" data-copy-idx="${idx}">📋 一键复制提示词（去豆包 / 即梦直接用）</button>
+        `;
+        card.querySelector('[data-copy-idx]').addEventListener('click', async () => {
+          try {
+            await navigator.clipboard.writeText(fullText);
+            toast(`已复制「${item.title}」，可直接去豆包/即梦粘贴生图！`);
+          } catch {
+            toast('复制失败，请手动选中文本框内容复制');
+          }
+        });
+        box.appendChild(card);
+      });
+
+      const sel = $('img2imgPromptSel');
+      const prev = sel.value;
+      sel.innerHTML = list.map((it) => `<option value="${it.id}">${it.title}</option>`).join('');
+      if (prev && list.some((it) => it.id === prev)) sel.value = prev;
+      const cur = list.find((it) => it.id === sel.value) || list[0];
+      if (cur && !$('img2imgCustomPrompt').dataset.edited) {
+        $('img2imgCustomPrompt').value = composePromptText(cur.prompt);
+      }
+    }
+
+    async function openStylizeModal() {
+      $('stylizeModal').classList.add('open');
+      try {
+        const data = await apiJson('/api/stylize/prompts');
+        if (Array.isArray(data.prompts) && data.prompts.length) state.stylizePrompts = data.prompts;
+        if (data.palette_constraint) state.stylizePaletteHint = data.palette_constraint;
+      } catch {}
+      renderStylizePromptCards();
+      try {
+        const cfg = await apiJson('/api/stylize/config');
+        if (cfg.provider) $('img2imgProvider').value = cfg.provider;
+        if (cfg.base_url) $('img2imgBaseUrl').value = cfg.base_url;
+        if (cfg.model) $('img2imgModel').value = cfg.model;
+        $('img2imgApiKey').placeholder = cfg.has_api_key ? '已保存在本机 user_config.json（留空保持不变）' : 'sk-...';
+      } catch {}
+    }
+
+    $('btnStylizeHub').addEventListener('click', openStylizeModal);
+    $('btnCloseStylizeModal').addEventListener('click', () => $('stylizeModal').classList.remove('open'));
+    $('chkStylizePalette').addEventListener('change', () => {
+      delete $('img2imgCustomPrompt').dataset.edited;
+      renderStylizePromptCards();
+    });
+    $('stylizeModalTabs').addEventListener('click', (e) => {
+      const b = e.target.closest('.seg-btn');
+      if (!b) return;
+      $('stylizeModalTabs').querySelectorAll('.seg-btn').forEach((x) => x.classList.toggle('active', x === b));
+      $('stylizeTabPrompts').classList.toggle('hidden', b.dataset.stab !== 'prompts');
+      $('stylizeTabApi').classList.toggle('hidden', b.dataset.stab !== 'api');
+    });
+    $('img2imgProvider').addEventListener('change', () => {
+      const d = IMG2IMG_DEFAULTS[$('img2imgProvider').value];
+      if (d && d.base) $('img2imgBaseUrl').value = d.base;
+      if (d && d.model) $('img2imgModel').value = d.model;
+    });
+    $('img2imgPromptSel').addEventListener('change', () => {
+      const list = state.stylizePrompts.length ? state.stylizePrompts : FALLBACK_PROMPTS;
+      const cur = list.find((it) => it.id === $('img2imgPromptSel').value);
+      if (cur) {
+        delete $('img2imgCustomPrompt').dataset.edited;
+        $('img2imgCustomPrompt').value = composePromptText(cur.prompt);
+      }
+    });
+    $('img2imgCustomPrompt').addEventListener('input', () => { $('img2imgCustomPrompt').dataset.edited = '1'; });
+
+    $('btnSaveImg2Img').addEventListener('click', async () => {
+      try {
+        await apiJson('/api/stylize/config', {
+          method: 'POST',
+          body: JSON.stringify({
+            provider: $('img2imgProvider').value,
+            base_url: $('img2imgBaseUrl').value.trim(),
+            model: $('img2imgModel').value.trim(),
+            api_key: $('img2imgApiKey').value.trim(),
+          }),
+        });
+        $('img2imgApiKey').value = '';
+        toast('图生图 API 配置已保存至本机 user_config.json');
+      } catch (err) { toast(`保存失败：${err.message}`); }
+    });
+
+    $('btnRunImg2Img').addEventListener('click', async () => {
+      const src = state.sourceDataUrl || exportComposedCanvasDataUrl();
+      if (!src) { toast('请先在主画布导入一张原图'); return; }
+      const prompt = $('img2imgCustomPrompt').value.trim();
+      if (!prompt) { toast('请输入或选择一个重绘提示词'); return; }
+      showProgress(true, '正在调用远程图生图 API 重绘扁平矢量底图...', 45);
+      try {
+        const res = await apiJson('/api/stylize/run', {
+          method: 'POST',
+          body: JSON.stringify({
+            image_base64: src,
+            prompt,
+            include_zx_palette: $('chkStylizePalette').checked,
+          }),
+        });
+        state.stylizedResultDataUrl = res.image_base64;
+        $('img2imgOrigPreview').src = src;
+        $('img2imgOutPreview').src = res.image_base64;
+        $('img2imgCompareWrap').classList.remove('hidden');
+        toast('扁平矢量底图重绘完成！可点击一键应用');
+      } catch (err) {
+        toast(`重绘失败：${err.message}`);
+      } finally {
+        showProgress(false);
+      }
+    });
+
+    $('btnApplyStylized').addEventListener('click', () => {
+      if (!state.stylizedResultDataUrl) return;
+      const img = new Image();
+      img.onload = () => {
+        state.sourceImage = img;
+        state.sourceDataUrl = state.stylizedResultDataUrl;
+        state.sourceFilename = (state.sourceFilename || 'stylized').replace(/\.[^.]+$/, '') + '_扁平底图.png';
+        $('createThumb').src = state.sourceDataUrl;
+        $('createFileName').textContent = state.sourceFilename;
+        $('createFileMeta').textContent = `${img.naturalWidth}×${img.naturalHeight} · AI 扁平底图`;
+        $('createDropEmpty').classList.add('hidden');
+        $('createDropLoaded').classList.remove('hidden');
+        $('btnCompileDraft').disabled = false;
+        $('btnGenerate').disabled = false;
+        // 自动切换至光滑矢量叠层模式
+        state.solverMode = 'smooth';
+        $('solverModeGroup').querySelectorAll('.choice-card').forEach((x) => x.classList.toggle('active', x.dataset.solver === 'smooth'));
+        $('stylizeModal').classList.remove('open');
+        setStageView('orig');
+        toast('已应用扁平矢量底图，点击「生成客单级蓝图」即出超光滑蓝图！');
+      };
+      img.src = state.stylizedResultDataUrl;
     });
   }
 
