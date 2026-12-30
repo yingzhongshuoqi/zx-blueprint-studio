@@ -1,0 +1,98 @@
+# 《诛仙绘境》ZX Blueprint Studio (v1.0.0)
+
+面向《诛仙世界》个人主页 V1 `.info` 贴纸蓝图的**独立原生 Rust 桌面创作工坊**。  
+彻底抛弃传统像素贪心堆叠思路，完整实现**客单画师赛璐璐转译 + 语义分层遮挡免抠 + 跨显卡解析 SDF 联合贴边 + 60fps 矢量交互编辑**，零 Python / 零 Node 依赖，双击即用。
+
+---
+
+## 核心亮点
+
+- **画师赛璐璐转译引擎 (`CelDraft`)**：CIELAB 保边双边滤波与碎斑吞并、冷暖线稿自动判定、官方 20 色离散调色配方（内置白言言经典肤色「象牙白 + 28% 樱粉」共享罩色层），杜绝抗锯齿脏边与星形杂刺。
+- **语义 Z 轴分层与「你盖我、我盖你」矢量分解**：自动排出后发 → 服饰 → 脸底 → 五官微线 → 共享肤色罩色 → 眼睛 → 前发刘海 → 装饰的严格层序；支持「垫底切线」匀称勾线与负空间凹曲线精准裁切。
+- **跨显卡硬件加速 (`wgpu` DX12 / Vulkan + DirectML)**：在 WGSL Compute Shader 中实现全部 8 形状解析 SDF 联合贴边优化，无缝兼容 NVIDIA / AMD / Intel 独显与核显，并内置完全同构的 Rayon CPU 多核回退。
+- **开箱即用 + 国内高速三档 AI 模型中心**：不下载任何模型也可纯 Rust 离线运行；内置 ModelScope / HF-Mirror 国内双镜像测速断点续传，提供「轻量档 / 中等档（推荐）/ 高级档」一键增强与本机 ONNX 导入。
+- **客单全流程工具箱**：
+  - 主页 1280×960 实战构图台（带真实左右主页 UI 安全避让参考叠层）
+  - **0 秒一键语义换色**（发色/肤色/瞳色/服饰/线稿一键出同款异色蓝图）
+  - **截断救星 · 11 套客单画框与背景模板**（波点底、拍立得、日漫分镜、国风花窗、折扇云纹等）
+  - **60fps Canvas 矢量交互编辑 + 局部框选毫秒级精修**
+  - **双蓝图 / 情侣合图工坊**（按视觉面积自动分配 400 层预算）
+  - **已有 `.info` 逆向体检、一键瘦身与去纯色底变透底**
+  - **逐层构建回放器 + 纯 Rust 一键导出 8 秒解压 GIF**
+  - **导出前 5 项防翻车体检绿灯 + 自动定位游戏蓝图目录**
+
+---
+
+## 工作区架构
+
+```text
+zx-blueprint-studio/
+├── Cargo.toml                 # Rust Workspace (opt-level=3, lto=thin)
+├── crates/
+│   ├── zx-core/               # 官方 20 色/8 形状 SDF、V1 .info 编解码、2x 渲染与 GIF、11 模板、合图、提纯、5 项体检
+│   ├── zx-ai/                 # 国内双镜像三档模型中心、DirectML ONNX 推理封装、OpenAI 兼容 VLM 策划客户端
+│   ├── zx-vision/             # 抠图与封闭空腔镂空、CelDraft 赛璐璐色稿编译、Z 轴拓扑分层、五官解剖专精
+│   ├── zx-solver/             # 确定性矢量分解、垫底切线、共享罩色优化、wgpu DX12/Vulkan 解析 SDF 联合精修
+│   ├── zx-cli/                # 伴随命令行工具（批处理、自动化压测与脚本集成）
+│   └── zx-desktop/            # 零黑框原生 Windows WebView2 桌面壳 + 进程内 Axum REST/SSE 服务
+├── ui/                        # 零 CDN 零构建离线前端工坊（rust-embed 内嵌）
+├── scripts/
+│   └── package_portable.ps1   # Windows x64 绿色便携包打包脚本（~35-45MB，零模型权重）
+└── .github/workflows/
+    └── release-windows.yml    # 推送 v* Tag 自动编译发布 GitHub Release
+```
+
+---
+
+## 本地构建与运行
+
+需要 Rust 1.85+ (`x86_64-pc-windows-msvc`)：
+
+```powershell
+# 1. 运行全工作区单元测试
+cargo test --workspace
+
+# 2. 启动原生桌面端（无黑框窗口）
+cargo run --release -p zx-desktop
+
+# 3. 无头服务模式（用于自动化测试或浏览器访问）
+cargo run --release -p zx-desktop -- --headless --port 18888
+
+# 4. 打包 Windows 绿色便携版 (.zip)
+./scripts/package_portable.ps1 -Version 1.0.0
+```
+
+---
+
+## 伴随 CLI 用法 (`zx-cli`)
+
+```powershell
+# 查看可用 GPU (DX12/Vulkan) 与 DirectML/CPU 加速环境
+zx-cli devices
+
+# 生成客单级蓝图（支持 lean / artisan / master 与 11 套模板）
+zx-cli generate "立绘.png" --preset artisan --template transparent --out "成品.info"
+
+# 仅生成 20 色画师赛璐璐色稿预审图
+zx-cli draft "立绘.png" --out "draft.png"
+
+# 已有 .info 一键瘦身并去纯色底变透底
+zx-cli purify "原蓝图.info" --strip-bg --out "透底瘦身.info"
+
+# 双人 / 情侣蓝图合图
+zx-cli compose "主体A.info" "主体B.info" --template polka_dots --out "双人合图.info"
+
+# 导出 8 秒逐层构建解压 GIF
+zx-cli gif "成品.info" --bg white --out "逐层解压.gif"
+
+# 5 项防翻车体检与 V1 官方 Codec 校验
+zx-cli audit "成品.info"
+zx-cli verify "成品.info"
+```
+
+---
+
+## 隐私与安全声明
+
+- 全部图像分割、赛璐璐编译、矢量分解、SDF 精修与 `.info` 编解码 100% 在本地执行。
+- 仓库与发行版便携包**不包含任何 `.onnx` 权重文件或个人 API Key**；模型与 VLM 配置均按用户确认保存在本地运行目录。

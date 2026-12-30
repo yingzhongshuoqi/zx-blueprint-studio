@@ -1,0 +1,52 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zx-core",
+    "crates/zx-vision",
+    "crates/zx-solver",
+    "crates/zx-ai",
+    "crates/zx-cli",
+    "crates/zx-desktop",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+authors = ["ZX Blueprint Studio Contributors"]
+repository = "https://github.com/zx-blueprint-studio/zx-blueprint-studio"
+description = "《诛仙绘境》ZX Blueprint Studio — 诛仙世界个人主页贴纸蓝图智能设计工坊"
+
+[workspace.dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+bytemuck = { version = "1.21", features = ["derive"] }
+clap = { version = "4.5", features = ["derive"] }
+futures-util = "0.3"
+gif = "0.13"
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+ndarray = "0.17"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "directml", "api-19"] }
+pollster = "0.4"
+rayon = "1.10"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wgpu = "24.0"
+
+zx-core = { path = "crates/zx-core" }
+zx-vision = { path = "crates/zx-vision" }
+zx-solver = { path = "crates/zx-solver" }
+zx-ai = { path = "crates/zx-ai" }
+
+[profile.release]
+lto = "thin"
+opt-level = 3
+strip = true
+codegen-units = 1

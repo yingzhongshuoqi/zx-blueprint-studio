@@ -1,0 +1,15 @@
+[package]
+name = "zx-vision"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+image.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zx-core.workspace = true
+zx-ai.workspace = true

@@ -1,0 +1,33 @@
+# Rust build artifacts
+/target/
+target/
+**/*.rs.bk
+
+# Model weights & runtime caches (never commit weights!)
+/models/
+models/
+*.onnx
+*.onnx.data
+*.ort
+*.bin
+
+# Build distribution & test runs
+/dist/
+dist/
+/runs/
+runs/
+*.zip
+
+# User local secrets & config (never commit API keys!)
+user_config.json
+.env
+.env.*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.log

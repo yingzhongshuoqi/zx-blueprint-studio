@@ -1,0 +1,588 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>诛仙绘境 · ZX Blueprint Studio</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="studio-shell">
+    <!-- Top Studio Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-crest" aria-hidden="true">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none">
+            <path d="M12 2L21 7.2V16.8L12 22L3 16.8V7.2L12 2Z" stroke="#e2b86b" stroke-width="1.6"/>
+            <path d="M12 2V12M12 12L21 7.2M12 12L3 7.2M12 12V22" stroke="#2dd4bf" stroke-width="1.2"/>
+            <circle cx="12" cy="12" r="2.3" fill="#f6ddb0"/>
+          </svg>
+        </div>
+        <span class="brand-name">诛仙绘境</span>
+        <span class="brand-sub">ZX Blueprint Studio 1.0</span>
+      </div>
+
+      <!-- Studio Workspace Modes -->
+      <nav class="mode-nav" id="modeNav">
+        <button type="button" class="mode-tab active" data-mode="create">画师创作台</button>
+        <button type="button" class="mode-tab" data-mode="compose">情侣合图工坊</button>
+        <button type="button" class="mode-tab" data-mode="purify">蓝图提纯去底</button>
+        <button type="button" class="mode-tab" data-mode="replay">逐层回放 · GIF</button>
+      </nav>
+
+      <div class="topbar-actions">
+        <button type="button" class="btn btn-jade" id="btnModelHub">模型中心</button>
+        <button type="button" class="btn" id="btnVlmDrawer">AI画师策划</button>
+        <button type="button" class="btn" id="btnGameDir" title="扫描并打开《诛仙世界》游戏蓝图目录">游戏目录</button>
+        <button type="button" class="btn btn-gold" id="btnExportInfo" disabled>导出 .info</button>
+      </div>
+    </header>
+
+    <!-- Main 3-Column Studio Body -->
+    <main class="studio-body">
+      <!-- LEFT RAIL: Context-sensitive Tool Controls -->
+      <aside class="panel">
+        <div class="panel-header">
+          <span class="panel-title" id="leftPanelTitle">构图与画师工坊</span>
+          <span style="font-family:var(--font-mono); font-size:11px; color:var(--jade-bright);" id="budgetBadge">预算 400 层</span>
+        </div>
+
+        <!-- MODE 1: Create Studio Controls -->
+        <div class="panel-scroll" id="leftCreate">
+          <!-- Upload & Composition -->
+          <section>
+            <div class="sec-head">
+              <h3>1. 导入原图与构图</h3>
+              <span class="meta">支持拖拽 / Ctrl+V</span>
+            </div>
+            <div class="dropzone" id="createDrop">
+              <input type="file" id="createFileInput" accept="image/png,image/jpeg,image/webp,image/bmp" hidden />
+              <div id="createDropEmpty">
+                <div class="dropzone-title">点击或拖入立绘 / 插画 / 截图</div>
+                <div class="dropzone-sub">自动识别透明通道与封闭背景空腔</div>
+              </div>
+              <div class="thumb-row hidden" id="createDropLoaded">
+                <img class="thumb-img" id="createThumb" alt="缩略图" />
+                <div style="min-width:0; flex:1;">
+                  <div class="dropzone-title" id="createFileName" style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">-</div>
+                  <div class="dropzone-sub" id="createFileMeta">-</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="ctrl-box" style="margin-top:8px;">
+              <div class="row-between">
+                <span style="font-size:11.5px; color:var(--text-2);">主页 UI 避让叠层（左菜单/右3D立绘）</span>
+                <label class="switch">
+                  <input type="checkbox" id="chkProfileOverlay" checked />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+              <div class="seg-row" id="compPresetRow">
+                <button type="button" class="seg-btn active" data-comp="left">居左避让</button>
+                <button type="button" class="seg-btn" data-comp="center">居中</button>
+                <button type="button" class="seg-btn" data-comp="fit">适配</button>
+                <button type="button" class="seg-btn" data-comp="fill">铺满</button>
+              </div>
+              <div class="row-between" style="font-size:11px; color:var(--text-2);">
+                <span>缩放 <b id="lblScale" style="color:var(--gold-bright);">100%</b> · 旋转 <b id="lblRot" style="color:var(--gold-bright);">0°</b></span>
+                <button type="button" class="btn btn-sm" id="btnResetComp">复位构图</button>
+              </div>
+              <input type="range" id="rngCompScale" min="30" max="220" value="100" />
+              <input type="range" id="rngCompRot" min="-45" max="45" value="0" />
+            </div>
+          </section>
+
+          <!-- Artisan CelDraft Palette & Lineart -->
+          <section>
+            <div class="sec-head">
+              <h3>2. 画师赛璐璐转译与调色</h3>
+              <span class="meta">白言言客单逻辑</span>
+            </div>
+            <div class="ctrl-box">
+              <div class="row-between">
+                <span style="font-size:11.5px; color:var(--text-2);">冷暖线稿策略</span>
+              </div>
+              <div class="seg-row" id="lineartGroup">
+                <button type="button" class="seg-btn active" data-lineart="auto">自动</button>
+                <button type="button" class="seg-btn" data-lineart="charcoal">炭黑</button>
+                <button type="button" class="seg-btn" data-lineart="crimson">深红</button>
+                <button type="button" class="seg-btn" data-lineart="navy">藏蓝</button>
+                <button type="button" class="seg-btn" data-lineart="none">无边</button>
+              </div>
+
+              <div class="row-between" style="margin-top:2px;">
+                <span style="font-size:11.5px; color:var(--text-2);">肤色共享罩色（象牙白 + 樱粉）</span>
+                <span style="font-family:var(--font-mono); color:var(--gold-bright); font-size:11.5px;" id="lblGlaze">28%</span>
+              </div>
+              <input type="range" id="rngGlaze" min="0" max="45" step="1" value="28" />
+
+              <div class="row-between">
+                <span style="font-size:11.5px; color:var(--text-2);">柔和渐变光影（仅色块内低频）</span>
+                <label class="switch">
+                  <input type="checkbox" id="chkSoftGrad" />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+            </div>
+          </section>
+
+          <!-- Quality Presets -->
+          <section>
+            <div class="sec-head">
+              <h3>3. 精炼层数档位</h3>
+              <span class="meta">精美度第一</span>
+            </div>
+            <div class="preset-grid" id="tierPresetGroup">
+              <button type="button" class="choice-card" data-preset="lean">
+                <div class="t">极简爽图</div>
+                <div class="d">≤150 层 · 轻盈</div>
+              </button>
+              <button type="button" class="choice-card active" data-preset="artisan">
+                <div class="t">客单精炼</div>
+                <div class="d">180~280 · 默认</div>
+              </button>
+              <button type="button" class="choice-card" data-preset="master">
+                <div class="t">满配精雕</div>
+                <div class="d">≤380 层 · 极致</div>
+              </button>
+            </div>
+          </section>
+
+          <!-- 11 Templates (Cutout Savior) -->
+          <section>
+            <div class="sec-head">
+              <h3>4. 截断救星 · 11 套客单画框与底纹</h3>
+              <span class="meta" id="lblTplCost">占用 0 层</span>
+            </div>
+            <div class="tpl-grid" id="templateGrid"></div>
+          </section>
+
+          <!-- Actions -->
+          <section style="display:flex; flex-direction:column; gap:7px;">
+            <button type="button" class="btn btn-jade btn-block" id="btnCompileDraft" disabled>1. 秒级编译赛璐璐色稿预审</button>
+            <button type="button" class="btn btn-gold btn-block" id="btnGenerate" disabled>2. 生成客单级蓝图 (GPU/SDF)</button>
+          </section>
+        </div>
+
+        <!-- MODE 2: Couple / Dual Composer -->
+        <div class="panel-scroll hidden" id="leftCompose">
+          <section>
+            <div class="sec-head">
+              <h3>双蓝图 / 情侣合图工坊</h3>
+              <span class="meta">自动按面积分 400 层</span>
+            </div>
+            <p style="font-size:11.5px; color:var(--text-2); margin-bottom:8px;">
+              支持拖入两张图片或两个已导出的 <code style="color:var(--jade-bright);">.info</code> 蓝图，自由排布位置与缩放，系统按视觉面积比例智能分配 400 层总预算并安全合并。
+            </p>
+            <div class="ctrl-box" style="margin-bottom:8px;">
+              <div class="row-between">
+                <b>主体 A（左/主位）</b>
+                <span id="compAMeta" style="font-size:11px; color:var(--text-3);">未加载</span>
+              </div>
+              <input type="file" id="compFileA" accept=".info,image/*" class="field-input" />
+              <div class="row-between" style="font-size:11px;"><span>水平偏移 X</span><span id="compAXVal">0</span></div>
+              <input type="range" id="compAX" min="-420" max="420" value="-180" />
+              <div class="row-between" style="font-size:11px;"><span>缩放比例</span><span id="compAScaleVal">85%</span></div>
+              <input type="range" id="compAScale" min="35" max="140" value="85" />
+            </div>
+
+            <div class="ctrl-box" style="margin-bottom:8px;">
+              <div class="row-between">
+                <b>主体 B（右/副位）</b>
+                <span id="compBMeta" style="font-size:11px; color:var(--text-3);">未加载</span>
+              </div>
+              <input type="file" id="compFileB" accept=".info,image/*" class="field-input" />
+              <div class="row-between" style="font-size:11px;"><span>水平偏移 X</span><span id="compBXVal">180</span></div>
+              <input type="range" id="compBX" min="-420" max="420" value="180" />
+              <div class="row-between" style="font-size:11px;"><span>缩放比例</span><span id="compBScaleVal">85%</span></div>
+              <input type="range" id="compBScale" min="35" max="140" value="85" />
+            </div>
+
+            <div class="ctrl-box" style="margin-bottom:10px;">
+              <div class="row-between">
+                <span style="font-size:11.5px;">合并底纹模板</span>
+                <select id="compTemplateSel" class="field-select" style="width:130px;">
+                  <option value="transparent">无背景透底</option>
+                  <option value="solid">智能纯色</option>
+                  <option value="polka_dots">白言言波点底</option>
+                  <option value="polaroid">拍立得相框</option>
+                  <option value="comic_panels">日漫分镜框</option>
+                </select>
+              </div>
+              <div class="row-between" style="font-size:11px; color:var(--jade-bright);">
+                <span>预计预算分配</span>
+                <span id="compBudgetPreview">A: 200 层 / B: 200 层</span>
+              </div>
+            </div>
+
+            <button type="button" class="btn btn-gold btn-block" id="btnRunCompose">合并生成双人蓝图</button>
+          </section>
+        </div>
+
+        <!-- MODE 3: Existing .info Purifier -->
+        <div class="panel-scroll hidden" id="leftPurify">
+          <section>
+            <div class="sec-head">
+              <h3>已有 .info 逆向提纯与去底</h3>
+              <span class="meta">废层体检 · 0秒魔改</span>
+            </div>
+            <div class="dropzone" id="purifyDrop">
+              <input type="file" id="purifyFileInput" accept=".info" hidden />
+              <div class="dropzone-title">拖入或点击选择任意 .info 蓝图</div>
+              <div class="dropzone-sub">自动检测隐藏遮挡废层、碎斑噪点、纯色背景与扩展 PasterId</div>
+            </div>
+
+            <div class="ctrl-box hidden" id="purifyReportBox" style="margin-top:10px;">
+              <div class="row-between"><span>原始层数</span><b id="purOrigLayers" style="color:var(--gold-bright);">-</b></div>
+              <div class="row-between"><span>完全被遮挡废层</span><b id="purDeadLayers" style="color:var(--amber);">-</b></div>
+              <div class="row-between"><span>低透明碎斑噪点</span><b id="purDebrisLayers" style="color:var(--amber);">-</b></div>
+              <div class="row-between"><span>连通纯色背景层</span><b id="purBgLayers" style="color:var(--jade-bright);">-</b></div>
+              <div class="row-between"><span>未知扩展 PasterId</span><b id="purUnknownIds" style="color:var(--text-2);">无</b></div>
+            </div>
+
+            <div style="display:flex; flex-direction:column; gap:7px; margin-top:10px;">
+              <button type="button" class="btn btn-jade btn-block" id="btnPurifySlim" disabled>一键瘦身（剔除废层与杂色碎斑）</button>
+              <button type="button" class="btn btn-gold btn-block" id="btnPurifyStripBg" disabled>一键抠除纯色底变透底立绘</button>
+              <button type="button" class="btn btn-block" id="btnPurifyToEditor" disabled>载入主画布继续精修 / 换色</button>
+            </div>
+          </section>
+        </div>
+
+        <!-- MODE 4: Timelapse Replay & 8s GIF -->
+        <div class="panel-scroll hidden" id="leftReplay">
+          <section>
+            <div class="sec-head">
+              <h3>白言言同款逐层解压回放</h3>
+              <span class="meta">8秒纯 Rust GIF</span>
+            </div>
+            <p style="font-size:11.5px; color:var(--text-2); margin-bottom:10px;">
+              直观观看蓝图如何按「后发 → 服饰 → 脸底 → 共享罩色 → 五官 → 刘海 → 装饰」顺序逐层构建、互相遮挡切出干净利落的线条。
+            </p>
+            <div class="ctrl-box">
+              <div class="row-between">
+                <span>当前回放层数</span>
+                <b id="replaySideCount" style="font-family:var(--font-mono); color:var(--gold-bright);">0 / 0</b>
+              </div>
+              <div class="row-between">
+                <span>当前语义分组</span>
+                <span id="replaySideGroup" style="color:var(--jade-bright);">-</span>
+              </div>
+              <div class="row-between">
+                <span>GIF 导出背景底色</span>
+                <select id="gifBgSelect" class="field-select" style="width:120px;">
+                  <option value="white">纯白底</option>
+                  <option value="dark">暗灰棋盘格</option>
+                </select>
+              </div>
+              <div class="row-between">
+                <span>GIF 分辨率</span>
+                <select id="gifScaleSelect" class="field-select" style="width:120px;">
+                  <option value="640">640×480 (推荐)</option>
+                  <option value="480">480×360 (轻量)</option>
+                </select>
+              </div>
+            </div>
+            <button type="button" class="btn btn-gold btn-block" id="btnExportGif" style="margin-top:10px;" disabled>一键导出 8 秒解压 GIF</button>
+          </section>
+        </div>
+      </aside>
+
+      <!-- CENTER COLUMN: 1280x960 Interactive Vector Canvas & View Switcher -->
+      <section class="center-col">
+        <div class="panel stage-bar">
+          <div class="seg-row" id="stageViewTabs" style="width:auto; min-width:340px;">
+            <button type="button" class="seg-btn active" data-view="orig">原图构图</button>
+            <button type="button" class="seg-btn" data-view="draft">20色色稿</button>
+            <button type="button" class="seg-btn" data-view="stickers">矢量贴纸</button>
+            <button type="button" class="seg-btn" data-view="closeup">4×五官特写</button>
+          </div>
+
+          <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+            <div class="seg-row" id="backdropTabs" style="width:auto;">
+              <button type="button" class="seg-btn active" data-bg="checker">棋盘透底</button>
+              <button type="button" class="seg-btn" data-bg="white">白底</button>
+              <button type="button" class="seg-btn" data-bg="dark">深墨</button>
+            </div>
+            <button type="button" class="btn btn-sm" id="btnRoiTool" title="框选局部区域毫秒级精修">框选精修</button>
+            <button type="button" class="btn btn-sm" id="btnUndo" title="撤销 Ctrl+Z">撤销</button>
+            <button type="button" class="btn btn-sm" id="btnRedo" title="重做 Ctrl+Y">重做</button>
+          </div>
+        </div>
+
+        <div class="panel viewport-wrap" id="viewportWrap">
+          <div class="canvas-holder bg-checker" id="canvasHolder">
+            <canvas id="mainCanvas" width="1280" height="960"></canvas>
+            <img class="stage-overlay-img" id="overlayDraftImg" alt="20色赛璐璐稿" />
+            <img class="stage-overlay-img" id="overlayCloseupImg" alt="4×五官特写" />
+          </div>
+
+          <!-- Live Job Progress Pill -->
+          <div class="progress-pill" id="progressPill">
+            <span class="spinner"></span>
+            <div style="flex:1; min-width:0;">
+              <div class="row-between" style="font-size:11.5px; margin-bottom:4px;">
+                <span id="progText">处理中...</span>
+                <b id="progPct" style="font-family:var(--font-mono); color:var(--gold-bright);">0%</b>
+              </div>
+              <div class="pbar"><div class="pbar-fill" id="progBar"></div></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bottom Timeline Bar (visible in Replay or Stickers mode) -->
+        <div class="panel replay-bar" id="replayBar">
+          <button type="button" class="btn btn-sm btn-jade" id="btnReplayToggle">▶ 播放逐层</button>
+          <select id="replaySpeed" class="field-select" style="width:74px;">
+            <option value="0.5">0.5×</option>
+            <option value="1" selected>1×</option>
+            <option value="2">2×</option>
+            <option value="4">4×</option>
+          </select>
+          <input type="range" id="replaySlider" min="0" max="0" value="0" style="flex:1;" />
+          <span id="replayCounter" style="font-family:var(--font-mono); font-size:11.5px; color:var(--gold-bright); min-width:68px; text-align:right;">0 / 0</span>
+        </div>
+      </section>
+
+      <!-- RIGHT RAIL: Semantic Recolor / Layers / Sticker Inspector / 5 Audit Lights -->
+      <aside class="panel">
+        <div class="sub-tabs" id="rightTabs">
+          <button type="button" class="sub-tab active" data-rtab="recolor">语义换色</button>
+          <button type="button" class="sub-tab" data-rtab="layers">图层树</button>
+          <button type="button" class="sub-tab" data-rtab="inspector">贴纸属性</button>
+          <button type="button" class="sub-tab" data-rtab="audit">5项体检</button>
+        </div>
+
+        <!-- Right Tab 1: Semantic Color Slot Remapping -->
+        <div class="panel-scroll" id="rtabRecolor">
+          <div class="sec-head">
+            <h3>0 秒一键语义全局换色</h3>
+            <span class="meta">同款异色</span>
+          </div>
+          <div id="slotList" style="display:flex; flex-direction:column; gap:6px;"></div>
+          <div class="ctrl-box" id="slotPaletteBox" style="margin-top:4px;">
+            <div class="row-between">
+              <span style="font-size:11.5px; color:var(--text-2);">点击替换色槽：<b id="activeSlotLabel" style="color:var(--gold-bright);">请先选择色槽</b></span>
+            </div>
+            <div class="swatch-grid" id="recolorSwatchGrid"></div>
+          </div>
+        </div>
+
+        <!-- Right Tab 2: Semantic Layer Tree -->
+        <div class="panel-scroll hidden" id="rtabLayers">
+          <div class="row-between">
+            <span style="font-size:11.5px; color:var(--text-2);">按 Z 轴语义分组管理</span>
+            <button type="button" class="btn btn-sm" id="btnAddSticker">+ 新增贴纸</button>
+          </div>
+          <div id="layerTree" style="display:flex; flex-direction:column; gap:7px;"></div>
+        </div>
+
+        <!-- Right Tab 3: Selected Sticker Inspector -->
+        <div class="panel-scroll hidden" id="rtabInspector">
+          <div id="inspectorEmpty" style="color:var(--text-3); text-align:center; padding:28px 10px;">
+            在「矢量贴纸」视图点击画布贴纸或图层树条目即可 60fps 直接拖拽/缩放/旋转与精调属性。
+          </div>
+          <div id="inspectorBody" class="hidden" style="display:flex; flex-direction:column; gap:10px;">
+            <div class="row-between">
+              <b id="inspTitle" style="color:var(--gold-bright);">第 #1 层</b>
+              <div style="display:flex; gap:4px;">
+                <button type="button" class="btn btn-sm" id="btnLayerUp" title="上移一层">↑</button>
+                <button type="button" class="btn btn-sm" id="btnLayerDown" title="下移一层">↓</button>
+                <button type="button" class="btn btn-sm" id="btnLayerDup" title="复制">复制</button>
+                <button type="button" class="btn btn-sm btn-danger" id="btnLayerDel" title="删除">删除</button>
+              </div>
+            </div>
+
+            <div class="ctrl-box">
+              <div class="row-between"><span>形状 (8 官方几何)</span></div>
+              <select id="inspShape" class="field-select"></select>
+              <div class="row-between" style="margin-top:4px;"><span>官方 20 色调色盘</span></div>
+              <div class="swatch-grid" id="inspSwatchGrid"></div>
+            </div>
+
+            <div class="ctrl-box">
+              <div class="row-between"><span>不透明度 Transparency</span><b id="inspAlphaVal" style="color:var(--gold-bright);">100%</b></div>
+              <input type="range" id="inspAlpha" min="1" max="100" value="100" />
+              <div class="row-between"><span>旋转角度 Rotation</span><b id="inspRotVal" style="color:var(--gold-bright);">0°</b></div>
+              <input type="range" id="inspRot" min="0" max="359" value="0" />
+              <div style="display:grid; grid-template-columns:1fr 1fr; gap:6px; margin-top:4px;">
+                <div>
+                  <span style="font-size:10.5px; color:var(--text-3);">X</span>
+                  <input type="number" step="0.5" id="inspX" class="field-input" />
+                </div>
+                <div>
+                  <span style="font-size:10.5px; color:var(--text-3);">Y</span>
+                  <input type="number" step="0.5" id="inspY" class="field-input" />
+                </div>
+                <div>
+                  <span style="font-size:10.5px; color:var(--text-3);">宽 SizeX (≥10)</span>
+                  <input type="number" step="0.5" min="10" id="inspW" class="field-input" />
+                </div>
+                <div>
+                  <span style="font-size:10.5px; color:var(--text-3);">高 SizeY (≥10)</span>
+                  <input type="number" step="0.5" min="10" id="inspH" class="field-input" />
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right Tab 4: 5 Export Audit Green Lights -->
+        <div class="panel-scroll hidden" id="rtabAudit">
+          <div class="row-between">
+            <h3 style="font-size:12px; color:var(--gold-bright);">导出前 5 项防翻车体检</h3>
+            <button type="button" class="btn btn-sm" id="btnRunAudit">重新体检</button>
+          </div>
+          <div class="audit-list" id="auditList"></div>
+          <div class="ctrl-box" style="margin-top:6px;">
+            <div style="font-size:11.5px; color:var(--text-2); margin-bottom:4px;">《诛仙世界》本地蓝图目录</div>
+            <div id="gameDirList" style="font-size:11px; color:var(--text-3); word-break:break-all;">点击上方「游戏目录」自动扫描定位</div>
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- Bottom Hardware & Canvas Status Bar -->
+    <footer class="statusbar">
+      <div class="status-group">
+        <span class="badge-hw" id="hwGpuBadge">检测加速硬件...</span>
+        <span id="hwDmlBadge">DirectML: 检测中</span>
+      </div>
+      <div class="status-group">
+        <span id="coordStatus">画布 1280×960</span>
+        <span id="layerCountStatus">0 / 400 层</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- MODAL 1: 3-Tier Domestic Model Hub -->
+  <div class="modal-mask" id="modelModal">
+    <div class="modal-card">
+      <div class="row-between">
+        <div>
+          <h2 style="font-family:var(--font-display); font-size:18px; color:var(--gold-bright);">国内直连 AI 模型中心</h2>
+          <p style="font-size:12px; color:var(--text-2); margin-top:2px;">
+            不下载任何模型也可开箱纯 Rust 使用；按需任选一档推荐套餐，自动走 ModelScope / HF-Mirror 国内高速镜像断点续传。
+          </p>
+        </div>
+        <button type="button" class="btn" id="btnCloseModelModal">关闭</button>
+      </div>
+
+      <div class="row-between" style="padding:8px 12px; border-radius:9px; background:var(--bg-input); border:1px solid var(--border); font-size:12px;">
+        <span>当前测速优选镜像：<b id="mirrorLabel" style="color:var(--jade-bright);">ModelScope 国内直连</b></span>
+        <span style="font-family:var(--font-mono); font-size:11px; color:var(--text-2);" id="modelDirLabel">models/</span>
+      </div>
+
+      <!-- 3 Clean User-Friendly Tier Cards -->
+      <div class="tier-grid" id="modelTierGrid">
+        <div class="tier-card" data-tier="light">
+          <span class="tier-badge">核显 / 低速网首选</span>
+          <h3 style="font-size:15px;">轻量档</h3>
+          <div class="tier-size">约 44 MB</div>
+          <p style="font-size:11.5px; color:var(--text-2); flex:1;">
+            极速轻量抠图模型，秒级下载即用，显著提升复杂非纯色背景的人物抠图边缘。
+          </p>
+          <button type="button" class="btn btn-jade btn-block" data-install-tier="light">一键安装轻量档</button>
+        </div>
+
+        <div class="tier-card recommended" data-tier="medium">
+          <span class="tier-badge" style="background:var(--gold-soft); color:var(--gold-bright);">默认推荐 · 二次元专精</span>
+          <h3 style="font-size:15px; color:var(--gold-bright);">中等档</h3>
+          <div class="tier-size">ISNet-Anime + HRNet 五官 (~210 MB)</div>
+          <p style="font-size:11.5px; color:var(--text-2); flex:1;">
+            动漫发丝精细抠图 + 精准五官解剖锚点（双眼/睫毛/微笑曲线/鼻影），绝大多数角色立绘的最佳选择。
+          </p>
+          <button type="button" class="btn btn-gold btn-block" data-install-tier="medium">一键安装推荐档</button>
+        </div>
+
+        <div class="tier-card" data-tier="high">
+          <span class="tier-badge">发烧友满配</span>
+          <h3 style="font-size:15px;">高级档</h3>
+          <div class="tier-size">BiRefNet + HRNet (~460 MB)</div>
+          <p style="font-size:11.5px; color:var(--text-2); flex:1;">
+            高分辨率旗舰抠图与半透明纱裙/细发梢分割，配合 DirectML 硬件加速获得极致边缘精度。
+          </p>
+          <button type="button" class="btn btn-jade btn-block" data-install-tier="high">一键安装高级档</button>
+        </div>
+      </div>
+
+      <!-- Download Confirmation Box -->
+      <div class="ctrl-box hidden" id="tierConfirmBox" style="border-color:var(--border-gold);">
+        <div class="row-between">
+          <b id="confirmTitle" style="color:var(--gold-bright);">确认下载模型套餐</b>
+          <span id="confirmSize" style="font-family:var(--font-mono); color:var(--jade-bright);"></span>
+        </div>
+        <div id="confirmDetails" style="font-size:11.5px; color:var(--text-2);"></div>
+        <div class="row-between" style="justify-content:flex-end; gap:8px;">
+          <button type="button" class="btn" id="btnCancelConfirm">取消</button>
+          <button type="button" class="btn btn-gold" id="btnDoInstallTier">确认高速下载</button>
+        </div>
+      </div>
+
+      <!-- Live Download Progress -->
+      <div class="ctrl-box hidden" id="modelDlProgressBox">
+        <div class="row-between">
+          <span id="modelDlText">准备下载...</span>
+          <b id="modelDlPct" style="font-family:var(--font-mono); color:var(--gold-bright);">0%</b>
+        </div>
+        <div class="pbar"><div class="pbar-fill" id="modelDlBar"></div></div>
+      </div>
+
+      <!-- Collapsible Advanced Single-Model Management -->
+      <details class="adv-box">
+        <summary>高级管理（单模型状态开关 / 导入本机已有 ONNX / 清理缓存）</summary>
+        <div id="advModelList" style="display:flex; flex-direction:column; gap:6px; margin-top:10px;"></div>
+        <div style="display:flex; gap:8px; margin-top:10px; flex-wrap:wrap;">
+          <button type="button" class="btn btn-sm btn-jade" id="btnImportOnnx">导入本机已有 .onnx 文件</button>
+          <button type="button" class="btn btn-sm btn-danger" id="btnClearModelCache">清理全部模型缓存</button>
+        </div>
+      </details>
+    </div>
+  </div>
+
+  <!-- MODAL 2: VLM Artisan Planner Drawer -->
+  <div class="modal-mask" id="vlmModal">
+    <div class="modal-card" style="width:min(560px, 100%);">
+      <div class="row-between">
+        <div>
+          <h2 style="font-family:var(--font-display); font-size:18px; color:var(--gold-bright);">AI 画师策划（VLM 视觉参谋）</h2>
+          <p style="font-size:11.5px; color:var(--text-2); margin-top:2px;">配置仅保存在本机 <code>user_config.json</code>，绝不上传或入库。</p>
+        </div>
+        <button type="button" class="btn" id="btnCloseVlmModal">关闭</button>
+      </div>
+
+      <div class="ctrl-box">
+        <div class="row-between"><span>模型服务预设</span></div>
+        <select id="vlmProvider" class="field-select">
+          <option value="gemini">Google Gemini (OpenAI 兼容)</option>
+          <option value="qwen">通义千问 Qwen-VL (DashScope)</option>
+          <option value="deepseek">DeepSeek / 硅基流动</option>
+          <option value="ollama">本机 Ollama (免 Key)</option>
+          <option value="custom">自定义 OpenAI 兼容端点</option>
+        </select>
+
+        <span style="font-size:11px; color:var(--text-2);">API Base URL</span>
+        <input type="text" id="vlmBaseUrl" class="field-input" placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1" />
+
+        <span style="font-size:11px; color:var(--text-2);">模型名称 Model</span>
+        <input type="text" id="vlmModel" class="field-input" placeholder="qwen-vl-max / gemini-2.5-flash" />
+
+        <span style="font-size:11px; color:var(--text-2);">API Key（本机加密/本地保存）</span>
+        <input type="password" id="vlmApiKey" class="field-input" placeholder="sk-... (Ollama 可留空)" />
+      </div>
+
+      <div class="row-between">
+        <button type="button" class="btn" id="btnSaveVlm">保存配置</button>
+        <button type="button" class="btn btn-gold" id="btnRunVlmPlan">分析当前图片并一键应用画师策划</button>
+      </div>
+
+      <pre id="vlmResultBox" class="hidden" style="padding:10px; border-radius:8px; background:#070a10; border:1px solid var(--border); font-family:var(--font-mono); font-size:11.5px; color:var(--jade-bright); max-height:200px; overflow:auto; white-space:pre-wrap;"></pre>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div class="toast" id="toast"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
