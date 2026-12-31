@@ -98,21 +98,21 @@
           <section>
             <div class="sec-head">
               <h3>2. 求解模式 · 描边与调色</h3>
-              <span class="meta">平整光滑 · 零废层</span>
+              <span class="meta">实色遮挡拟合 · 零废层</span>
             </div>
             <div class="ctrl-box">
               <div class="row-between">
-                <span style="font-size:11.5px; color:var(--text-2);">求解引擎模式</span>
-                <span style="font-size:10.5px; color:var(--jade-bright);">达标即停不硬凑层</span>
+                <span style="font-size:11.5px; color:var(--text-2);">实色遮挡拟合（椭圆/三角/矩形纯实色分层）</span>
+                <span style="font-size:10.5px; color:var(--jade-bright);">由底向面分层遮盖</span>
               </div>
               <div class="preset-grid" style="grid-template-columns:1fr 1fr;" id="solverModeGroup">
                 <button type="button" class="choice-card active" data-solver="smooth">
-                  <div class="t">光滑矢量叠层</div>
-                  <div class="d">默认推荐 · 极净零废层</div>
+                  <div class="t">实色平滑遮挡</div>
+                  <div class="d">默认推荐 · 椭圆/三角/矩形纯实色分层</div>
                 </button>
                 <button type="button" class="choice-card" data-solver="carve">
-                  <div class="t">精细几何雕刻</div>
-                  <div class="d">复杂折纸 / 厚涂适配</div>
+                  <div class="t">实色精细雕刻</div>
+                  <div class="d">折纸锐角 / 高密细线反切</div>
                 </button>
               </div>
 
@@ -143,10 +143,10 @@
               </div>
 
               <div class="row-between" style="margin-top:2px;">
-                <span style="font-size:11.5px; color:var(--text-2);">肤色共享罩色（象牙白 + 樱粉）</span>
-                <span style="font-family:var(--font-mono); color:var(--gold-bright); font-size:11.5px;" id="lblGlaze">28%</span>
+                <span style="font-size:11.5px; color:var(--text-2);">可选肤色罩色（默认 0 纯实色）</span>
+                <span style="font-family:var(--font-mono); color:var(--gold-bright); font-size:11.5px;" id="lblGlaze">0% (纯实色)</span>
               </div>
-              <input type="range" id="rngGlaze" min="0" max="45" step="1" value="28" />
+              <input type="range" id="rngGlaze" min="0" max="45" step="1" value="0" />
 
               <div class="row-between">
                 <span style="font-size:11.5px; color:var(--text-2);">柔和渐变光影（仅色块内低频）</span>
@@ -166,16 +166,16 @@
             </div>
             <div class="preset-grid" id="tierPresetGroup">
               <button type="button" class="choice-card" data-preset="lean">
-                <div class="t">极简爽图</div>
-                <div class="d">≤150 层 · 轻盈</div>
+                <div class="t">极速轻量档</div>
+                <div class="d">≤160 层 · 快速轻盈</div>
               </button>
               <button type="button" class="choice-card active" data-preset="artisan">
-                <div class="t">客单精炼</div>
-                <div class="d">180~280 · 默认</div>
+                <div class="t">常规较快档·推荐</div>
+                <div class="d">≤280~320 · 实色均衡</div>
               </button>
               <button type="button" class="choice-card" data-preset="master">
-                <div class="t">满配精雕</div>
-                <div class="d">≤380 层 · 极致</div>
+                <div class="t">高精慢速迭代档</div>
+                <div class="d">≤400 层 · 全分辨率精雕</div>
               </button>
             </div>
           </section>
@@ -618,7 +618,7 @@
         <div>
           <h2 style="font-family:var(--font-display); font-size:18px; color:var(--gold-bright);">✨ 扁平矢量底图助手（零门槛豆包提示词 + API 直连）</h2>
           <p style="font-size:12px; color:var(--text-2); margin-top:2px;">
-            先将写实/厚涂/复杂原图转为扁平纯色矢量贴纸底图，再配合「光滑矢量叠层」模式，即可 60~160 层出卡比/小樱级超平整商业蓝图！
+            先将写实/厚涂/复杂原图转为扁平纯色矢量贴纸底图，再配合「实色平滑遮挡」模式，即可出极净纯实色分层蓝图！
           </p>
         </div>
         <button type="button" class="btn" id="btnCloseStylizeModal">关闭</button>
@@ -634,7 +634,7 @@
         <div class="step-strip">
           <div><b style="color:var(--gold-bright);">① 发原图给豆包 / 即梦</b><br/>打开豆包、即梦或 ChatGPT 上传原图</div>
           <div><b style="color:var(--gold-bright);">② 粘贴黄金提示词</b><br/>点下方一键复制直接发送生成扁平底图</div>
-          <div><b style="color:var(--jade-bright);">③ 拖回本软件出图</b><br/>默认「光滑矢量叠层」秒出极净零废层蓝图</div>
+          <div><b style="color:var(--jade-bright);">③ 拖回本软件出图</b><br/>默认「实色平滑遮挡」秒出极净零废层蓝图</div>
         </div>
 
         <div class="row-between" style="padding:8px 12px; border-radius:9px; background:var(--bg-input); border:1px solid var(--border);">
@@ -701,7 +701,7 @@
               <img id="img2imgOutPreview" alt="重绘图" />
             </div>
           </div>
-          <button type="button" class="btn btn-jade btn-block" id="btnApplyStylized">一键应用为当前底图（立即使用光滑矢量叠层）</button>
+          <button type="button" class="btn btn-jade btn-block" id="btnApplyStylized">一键应用为当前底图（立即使用实色平滑遮挡）</button>
         </div>
       </div>
     </div>

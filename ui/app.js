@@ -74,19 +74,31 @@
       const a = (i / 48) * Math.PI * 2;
       circle.push([0.5 * Math.cos(a), 0.5 * Math.sin(a)]);
     }
+    const heartHalf = [
+      [0.0, -17.5], [1.5, -22.0], [3.5, -26.0], [6.5, -29.0], [9.5, -31.5], [13.0, -33.2],
+      [16.5, -34.1], [20.5, -34.3], [24.5, -34.0], [28.0, -33.2], [31.5, -31.8],
+      [35.0, -29.4], [38.0, -26.4], [40.5, -22.3], [42.2, -18.0], [43.0, -13.0], [42.6, -8.0],
+      [41.0, -2.8], [38.0, 3.3], [33.5, 9.4], [28.0, 15.4], [21.0, 20.9], [0.0, 34.5],
+    ];
     const heart = [];
-    for (let i = 0; i < 44; i++) {
-      const t = (i / 44) * Math.PI * 2;
-      const x = 16 * Math.pow(Math.sin(t), 3);
-      const y = -(13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t));
-      heart.push([x / 34, y / 34]);
+    for (const [x, y] of heartHalf) {
+      heart.push([x / 86.0, y / 86.0]);
     }
-    const star = [];
-    for (let i = 0; i < 10; i++) {
-      const a = -Math.PI / 2 + (i * Math.PI) / 5;
-      const r = i % 2 === 0 ? 0.5 : 0.21;
-      star.push([r * Math.cos(a), r * Math.sin(a)]);
+    for (let i = heartHalf.length - 2; i >= 1; i--) {
+      heart.push([-heartHalf[i][0] / 86.0, heartHalf[i][1] / 86.0]);
     }
+    const star = [
+      [0.0, -0.475528],
+      [0.118034, -0.112257],
+      [0.5, -0.112257],
+      [0.190983, 0.112257],
+      [0.309017, 0.475528],
+      [0.0, 0.251014],
+      [-0.309017, 0.475528],
+      [-0.190983, 0.112257],
+      [-0.5, -0.112257],
+      [-0.118034, -0.112257],
+    ];
     return {
       361360: [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]],
       361361: [[0, -0.5], [0.5, 0.5], [-0.5, 0.5]],
@@ -116,7 +128,7 @@
     dieCutBorder: 'none', // none | white | double_accent_white
     outlineWidth: 3.5,
     lineart: 'auto',
-    skinGlazeAlpha: 28,
+    skinGlazeAlpha: 0,
     softGradient: false,
     preset: 'artisan',
     template: 'transparent',
@@ -242,8 +254,22 @@
     const maxCy = CH - minCy;
     const cx = Math.max(minCx, Math.min(maxCx, s.PositionX + s.SizeX * 0.5));
     const cy = Math.max(minCy, Math.min(maxCy, s.PositionY + s.SizeY * 0.5));
-    s.PositionX = Number((cx - s.SizeX * 0.5).toFixed(4));
-    s.PositionY = Number((cy - s.SizeY * 0.5).toFixed(4));
+    s.SizeX = Number(Math.max(10, Math.min(CW - 0.5, s.SizeX)).toFixed(4));
+    s.SizeY = Number(Math.max(10, Math.min(CH - 0.5, s.SizeY)).toFixed(4));
+    s.PositionX = Number(Math.max(0, Math.min(CW - s.SizeX, cx - s.SizeX * 0.5)).toFixed(4));
+    s.PositionY = Number(Math.max(0, Math.min(CH - s.SizeY, cy - s.SizeY * 0.5)).toFixed(4));
+    if (s.PositionX + s.SizeX > CW) {
+      s.PositionX = Number(Math.max(0, Math.min(CW - s.SizeX, CW - s.SizeX)).toFixed(4));
+      if (s.PositionX + s.SizeX > CW) {
+        s.SizeX = Number(Math.max(10, Math.min(s.SizeX, CW - s.PositionX)).toFixed(4));
+      }
+    }
+    if (s.PositionY + s.SizeY > CH) {
+      s.PositionY = Number(Math.max(0, Math.min(CH - s.SizeY, CH - s.SizeY)).toFixed(4));
+      if (s.PositionY + s.SizeY > CH) {
+        s.SizeY = Number(Math.max(10, Math.min(s.SizeY, CH - s.PositionY)).toFixed(4));
+      }
+    }
     return s;
   }
 
@@ -884,6 +910,14 @@
       const outside = stickers.filter(stickerOutside).length;
       const stars = stickers.filter((s) => s.ShapeId === 361367).length;
       const tiny = stickers.filter((s) => s.SizeX * s.SizeY < 160 && s.Transparency < 35).length;
+      const translucent = stickers.filter((s) => s.Transparency < 100);
+      const legalGlaze = translucent.length === 1
+        && translucent[0].SizeX * translucent[0].SizeY >= 800
+        && translucent[0].Transparency >= 1 && translucent[0].Transparency <= 45
+        && [354530, 364336, 364341].includes(translucent[0].PasterId)
+        && [361362, 361360].includes(translucent[0].ShapeId);
+      const unexpectedTrans = legalGlaze ? 0 : translucent.length;
+      const transPct = stickers.length ? ((unexpectedTrans * 100) / stickers.length).toFixed(1) : '0.0';
       const rightOverlap = stickers.some((s) => s.PositionX + s.SizeX > CW * 0.78 && s.SizeX < 1000);
       items = [
         {
@@ -897,9 +931,11 @@
           detail: outside === 0 ? 'Outside = 0，100% 在 1280×960 内' : `发现 ${outside} 层旋转越界`,
         },
         {
-          name: '3. 画面纯净度（防星刺/杂斑）',
-          status: stars === 0 && tiny <= 2 ? 'pass' : 'warn',
-          detail: `五角星 ${stars} 层 · 低透明微碎块 ${tiny} 层`,
+          name: '3. 实色遮挡纯净度（防半透糊边/星刺）',
+          status: unexpectedTrans === 0 && stars === 0 && tiny <= 2 ? 'pass' : 'warn',
+          detail: unexpectedTrans > 0
+            ? `非预期半透明 ${unexpectedTrans} 层 (${transPct}%) · 五角星 ${stars} 层 · 微碎块 ${tiny} 层`
+            : `100% 纯实色遮挡 · 五角星 ${stars} 层 · 微碎块 ${tiny} 层`,
         },
         {
           name: '4. V1 官方 Codec 往返校验',
@@ -1602,7 +1638,7 @@
     });
     $('rngGlaze').addEventListener('input', () => {
       state.skinGlazeAlpha = Number($('rngGlaze').value);
-      $('lblGlaze').textContent = `${state.skinGlazeAlpha}%`;
+      $('lblGlaze').textContent = state.skinGlazeAlpha === 0 ? '0% (纯实色)' : `${state.skinGlazeAlpha}%`;
     });
     $('chkSoftGrad').addEventListener('change', () => { state.softGradient = $('chkSoftGrad').checked; });
     $('tierPresetGroup').addEventListener('click', (e) => {
@@ -1842,7 +1878,7 @@
         if (typeof plan.skin_glaze_alpha === 'number') {
           state.skinGlazeAlpha = plan.skin_glaze_alpha;
           $('rngGlaze').value = String(plan.skin_glaze_alpha);
-          $('lblGlaze').textContent = `${plan.skin_glaze_alpha}%`;
+          $('lblGlaze').textContent = plan.skin_glaze_alpha === 0 ? '0% (纯实色)' : `${plan.skin_glaze_alpha}%`;
         }
         toast('画师策划单已生成并自动应用！');
       } catch (err) { toast(`VLM 策划失败：${err.message}`); }
@@ -2023,12 +2059,12 @@
         $('createDropLoaded').classList.remove('hidden');
         $('btnCompileDraft').disabled = false;
         $('btnGenerate').disabled = false;
-        // 自动切换至光滑矢量叠层模式
+        // 自动切换至实色平滑遮挡模式
         state.solverMode = 'smooth';
         $('solverModeGroup').querySelectorAll('.choice-card').forEach((x) => x.classList.toggle('active', x.dataset.solver === 'smooth'));
         $('stylizeModal').classList.remove('open');
         setStageView('orig');
-        toast('已应用扁平矢量底图，点击「生成客单级蓝图」即出超光滑蓝图！');
+        toast('已应用扁平矢量底图，点击「生成客单级蓝图」即出纯实色分层蓝图！');
       };
       img.src = state.stylizedResultDataUrl;
     });

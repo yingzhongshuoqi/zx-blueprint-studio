@@ -40,10 +40,10 @@ enum Commands {
         /// 输出 .info 文件路径
         #[arg(short, long)]
         out: PathBuf,
-        /// 档位：lean (<=150) / artisan (180..280) / master (<=380)
+        /// 档位：lean/fast (<=160) / artisan/standard (<=280..320) / master/ultra (<=400)
         #[arg(long, default_value = "artisan")]
         preset: String,
-        /// 求解模式：smooth (光滑矢量叠层，默认) / carve (精细几何雕刻)
+        /// 求解模式：smooth (实色平滑遮挡，默认) / carve (实色精细雕刻)
         #[arg(long, default_value = "smooth")]
         mode: String,
         /// 模切贴纸外描边：none / white / double
@@ -73,8 +73,8 @@ enum Commands {
         /// 冷暖线稿模式（auto / charcoal / crimson / navy / none）
         #[arg(long, default_value = "auto")]
         lineart: String,
-        /// 肤色樱粉罩层不透明度（0..45，默认 28）
-        #[arg(long, default_value_t = 28)]
+        /// 可选肤色罩层不透明度（0..35，默认 0 为 100% 纯实色遮挡）
+        #[arg(long, default_value_t = 0)]
         skin_glaze: i32,
         /// 启用色块内部柔和渐变
         #[arg(long)]
@@ -98,13 +98,15 @@ enum Commands {
         mode: String,
         #[arg(long, default_value = "transparent")]
         template: String,
+        #[arg(long, default_value = "auto")]
+        bg: String,
         #[arg(long, default_value = "left")]
         layout: String,
         #[arg(long, default_value_t = 0.25)]
         right_margin: f64,
         #[arg(long, default_value = "auto")]
         lineart: String,
-        #[arg(long, default_value_t = 28)]
+        #[arg(long, default_value_t = 0)]
         skin_glaze: i32,
         #[arg(long)]
         soft_gradient: bool,
@@ -217,9 +219,10 @@ fn parse_lineart(s: &str) -> LineartStyle {
 }
 
 fn parse_preset(s: &str) -> QualityPreset {
-    match s {
-        "lean" => QualityPreset::Lean,
-        "master" => QualityPreset::Master,
+    match s.to_ascii_lowercase().as_str() {
+        "lean" | "fast" => QualityPreset::Lean,
+        "master" | "ultra" => QualityPreset::Master,
+        "artisan" | "standard" => QualityPreset::Artisan,
         _ => QualityPreset::Artisan,
     }
 }
@@ -329,6 +332,7 @@ fn main() -> Result<()> {
             out,
             mode,
             template,
+            bg,
             layout,
             right_margin,
             lineart,
@@ -343,14 +347,14 @@ fn main() -> Result<()> {
             let hub = default_model_hub();
             let opts = DraftOptions {
                 compose: ComposeConfig {
-                    bg_mode: parse_bg_mode("auto", tpl_kind),
+                    bg_mode: parse_bg_mode(&bg, tpl_kind),
                     layout: parse_layout(&layout),
                     right_margin: right_margin.clamp(0.0, 0.45),
                     ..Default::default()
                 },
                 lineart_style: parse_lineart(&lineart),
                 solver_mode: parse_solver_mode(&mode),
-                skin_pink_alpha: skin_glaze.clamp(0, 45),
+                skin_pink_alpha: skin_glaze.clamp(0, 35),
                 soft_gradient,
                 template_kind: tpl_kind,
                 template_cfg: TemplateConfig::default(),
@@ -424,7 +428,7 @@ fn main() -> Result<()> {
                 },
                 lineart_style,
                 solver_mode,
-                skin_pink_alpha: skin_glaze.clamp(0, 45),
+                skin_pink_alpha: skin_glaze.clamp(0, 35),
                 soft_gradient,
                 template_kind: tpl_kind,
                 template_cfg: TemplateConfig {
@@ -452,7 +456,7 @@ fn main() -> Result<()> {
                 cpu_only,
                 soft_gradient,
                 lineart_style,
-                skin_pink_alpha: skin_glaze.clamp(0, 45),
+                skin_pink_alpha: skin_glaze.clamp(0, 35),
                 project_name: name,
                 sdf_rounds_override: None,
             };

@@ -18,6 +18,7 @@ use ort::value::Tensor;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +65,7 @@ pub struct FaceLandmarks {
 
 static ORT_ENV: OnceLock<Result<(Arc<Environment>, String), String>> = OnceLock::new();
 static SESSION_CACHE: OnceLock<Mutex<HashMap<(PathBuf, bool), Arc<Mutex<Session>>>>> = OnceLock::new();
+static DML_DISABLED: AtomicBool = AtomicBool::new(false);
 
 fn session_cache() -> &'static Mutex<HashMap<(PathBuf, bool), Arc<Mutex<Session>>>> {
     SESSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -77,6 +79,10 @@ fn search_in_dir_and_dist(base: &Path, dll_name: &str) -> Option<PathBuf> {
     let rt = base.join("runtime").join(dll_name);
     if rt.is_file() {
         return Some(rt);
+    }
+    let rt_dlls = base.join("runtime_dlls").join(dll_name);
+    if rt_dlls.is_file() {
+        return Some(rt_dlls);
     }
     let dist_dir = base.join("dist");
     if dist_dir.is_dir() {
@@ -133,6 +139,13 @@ fn find_dll_in_search_paths(dll_name: &str) -> Option<PathBuf> {
     }
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
+            // 跳过 Windows 系统目录中的旧版 WinML inbox onnxruntime.dll（与 ort api-19 不兼容）
+            if dll_name.eq_ignore_ascii_case("onnxruntime.dll") {
+                let lower = dir.to_string_lossy().to_ascii_lowercase();
+                if lower.contains("\\windows\\system32") || lower.contains("\\windows\\syswow64") {
+                    continue;
+                }
+            }
             let p = dir.join(dll_name);
             if p.is_file() {
                 return Some(p);
@@ -142,6 +155,11 @@ fn find_dll_in_search_paths(dll_name: &str) -> Option<PathBuf> {
     None
 }
 
+fn directml_dll_present() -> bool {
+    find_dll_in_search_paths("DirectML.dll").is_some()
+        || Path::new(r"C:\Windows\System32\DirectML.dll").is_file()
+}
+
 fn ensure_ort_env() -> Result<(Arc<Environment>, String)> {
     let res = ORT_ENV.get_or_init(|| {
         let Some(dll_path) = find_dll_in_search_paths("onnxruntime.dll") else {
@@ -149,10 +167,19 @@ fn ensure_ort_env() -> Result<(Arc<Environment>, String)> {
         };
         let builder = ort::init_from(&dll_path)
             .map_err(|e| format!("动态加载 onnxruntime.dll 失败: {e}"))?;
+        // 挂载静默自定义日志并将遥测关闭，防止 DirectML/ORT 探测失败时向 stderr 打印冗余异常堆栈
+        let silent_logger: ort::logging::LoggerFunction = Arc::new(|level, category, _id, _loc, msg| {
+            if matches!(level, ort::logging::LogLevel::Fatal | ort::logging::LogLevel::Error) {
+                tracing::debug!(target: "ort", category = category, "ORT: {msg}");
+            }
+        });
         let env = builder
             .with_name("zx-blueprint-studio")
+            .with_telemetry(false)
+            .with_logger(silent_logger)
             .build()
             .map_err(|e| format!("初始化 ONNX Runtime 环境失败: {e}"))?;
+        env.set_log_level(ort::logging::LogLevel::Fatal);
         Ok((Arc::new(env), dll_path.to_string_lossy().into_owned()))
     });
     match res {
@@ -161,11 +188,10 @@ fn ensure_ort_env() -> Result<(Arc<Environment>, String)> {
     }
 }
 
-/// 探测本机 `onnxruntime.dll` 与 `DirectML.dll` 可用状态（绝不崩溃）。
+/// 探测本机 `onnxruntime.dll` 与 `DirectML.dll` 可用状态（静默优雅降级，绝不崩溃或刷屏）。
 pub fn probe_directml_status() -> DirectMlStatus {
     let ort_path = find_dll_in_search_paths("onnxruntime.dll");
-    let dml_found = find_dll_in_search_paths("DirectML.dll").is_some()
-        || Path::new(r"C:\Windows\System32\DirectML.dll").is_file();
+    let dml_found = directml_dll_present();
 
     if ort_path.is_none() {
         return DirectMlStatus {
@@ -179,22 +205,25 @@ pub fn probe_directml_status() -> DirectMlStatus {
     }
 
     match ensure_ort_env() {
-        Ok((_, path_str)) => DirectMlStatus {
-            ort_dll_found: true,
-            ort_dll_path: Some(path_str),
-            directml_dll_found: dml_found,
-            runtime_ready: true,
-            provider_label: if dml_found {
-                "DirectML GPU (DX12 跨显卡)".into()
-            } else {
-                "ONNX Runtime CPU".into()
-            },
-            note: if dml_found {
-                "ONNX Runtime + DirectML 已就绪，下载模型后即开启跨显卡加速。".into()
-            } else {
-                "ONNX Runtime CPU 已就绪（未检测到 DirectML.dll）。".into()
-            },
-        },
+        Ok((_, path_str)) => {
+            let dml_ep_ready = dml_found && !DML_DISABLED.load(Ordering::Relaxed) && ep::directml::api().is_some();
+            DirectMlStatus {
+                ort_dll_found: true,
+                ort_dll_path: Some(path_str),
+                directml_dll_found: dml_found,
+                runtime_ready: true,
+                provider_label: if dml_ep_ready {
+                    "DirectML GPU (DX12 跨显卡)".into()
+                } else {
+                    "ONNX Runtime CPU".into()
+                },
+                note: if dml_ep_ready {
+                    "ONNX Runtime + DirectML 已就绪，下载模型后即开启跨显卡加速。".into()
+                } else {
+                    "ONNX Runtime CPU 已就绪（DirectML GPU 不可用，已静默回退至 CPU）。".into()
+                },
+            }
+        }
         Err(e) => DirectMlStatus {
             ort_dll_found: true,
             ort_dll_path: ort_path.map(|p| p.to_string_lossy().into_owned()),
@@ -207,17 +236,23 @@ pub fn probe_directml_status() -> DirectMlStatus {
 }
 
 fn get_or_load_session(model_path: &Path, prefer_directml: bool) -> Result<(Arc<Mutex<Session>>, &'static str)> {
-    let canonical = std::fs::canonicalize(model_path).unwrap_or_else(|_| model_path.to_path_buf());
-    {
-        let cache = session_cache().lock().map_err(|_| anyhow!("Session 缓存锁异常"))?;
-        if let Some(sess) = cache.get(&(canonical.clone(), prefer_directml)) {
-            return Ok((sess.clone(), if prefer_directml { "DirectML/Cached" } else { "CPU/Cached" }));
-        }
-    }
-
+    // 必须先初始化 ONNX Runtime 环境（ensure_ort_env -> ort::init_from），
+    // 绝不能在此前调用 ep::directml::api() 或任何 ort API，否则会触发默认加载系统目录旧版 DLL 并 panic。
     let (env, _) = ensure_ort_env()?;
     if !model_path.is_file() {
         bail!("ONNX 模型文件不存在: {}", model_path.display());
+    }
+
+    let use_dml = prefer_directml
+        && !DML_DISABLED.load(Ordering::Relaxed)
+        && directml_dll_present()
+        && ep::directml::api().is_some();
+    let canonical = std::fs::canonicalize(model_path).unwrap_or_else(|_| model_path.to_path_buf());
+    {
+        let cache = session_cache().lock().map_err(|_| anyhow!("Session 缓存锁异常"))?;
+        if let Some(sess) = cache.get(&(canonical.clone(), use_dml)) {
+            return Ok((sess.clone(), if use_dml { "DirectML/Cached" } else { "CPU/Cached" }));
+        }
     }
 
     let load_cpu = || -> Result<Session> {
@@ -230,8 +265,8 @@ fn get_or_load_session(model_path: &Path, prefer_directml: bool) -> Result<(Arc<
             .map_err(|e| anyhow!("加载 ONNX 模型失败 ({}): {e}", model_path.display()))
     };
 
-    let (session, provider_tag) = if !prefer_directml {
-        (load_cpu()?, "CPU")
+    let (session, provider_tag, actual_dml) = if !use_dml {
+        (load_cpu()?, "CPU", false)
     } else {
         // DirectML 推荐关闭 memory_pattern / parallel_execution，并使用 Level1 基础图优化避免布局算子异常
         let make_dml_builder = || -> Result<ort::session::builder::SessionBuilder> {
@@ -258,9 +293,9 @@ fn get_or_load_session(model_path: &Path, prefer_directml: bool) -> Result<(Arc<
             .and_then(|mut b| b.commit_from_file(model_path).map_err(|e| anyhow!("{e}")));
 
         match try_dml_hp {
-            Ok(s) => (s, "DirectML-GPU"),
+            Ok(s) => (s, "DirectML-GPU", true),
             Err(e_hp) => {
-                tracing::warn!("DirectML HighPerformance 加载 {} 失败 ({e_hp})，尝试 device_id=0", model_path.display());
+                tracing::debug!("DirectML HighPerformance 加载 {} 失败 ({e_hp})，尝试 device_id=0", model_path.display());
                 let try_dml_0 = make_dml_builder()
                     .and_then(|b| {
                         b.with_execution_providers([
@@ -271,10 +306,11 @@ fn get_or_load_session(model_path: &Path, prefer_directml: bool) -> Result<(Arc<
                     })
                     .and_then(|mut b| b.commit_from_file(model_path).map_err(|e| anyhow!("{e}")));
                 match try_dml_0 {
-                    Ok(s) => (s, "DirectML-GPU0"),
+                    Ok(s) => (s, "DirectML-GPU0", true),
                     Err(e_d0) => {
-                        tracing::warn!("DirectML device 0 加载 {} 失败 ({e_d0})，自动回退 ONNX Runtime CPU", model_path.display());
-                        (load_cpu()?, "CPU-Fallback")
+                        DML_DISABLED.store(true, Ordering::Relaxed);
+                        tracing::debug!("DirectML device 0 加载 {} 失败 ({e_d0})，已静默回退 ONNX Runtime CPU", model_path.display());
+                        (load_cpu()?, "CPU-Fallback", false)
                     }
                 }
             }
@@ -283,7 +319,7 @@ fn get_or_load_session(model_path: &Path, prefer_directml: bool) -> Result<(Arc<
 
     let arc_sess = Arc::new(Mutex::new(session));
     if let Ok(mut cache) = session_cache().lock() {
-        cache.insert((canonical, prefer_directml), arc_sess.clone());
+        cache.insert((canonical, actual_dml), arc_sess.clone());
     }
     Ok((arc_sess, provider_tag))
 }
@@ -844,6 +880,31 @@ mod tests {
     fn test_probe_does_not_panic() {
         let st = probe_directml_status();
         assert!(!st.provider_label.is_empty());
+        // 验证缺失模型时走优雅错误返回而非 panic
+        let missing = PathBuf::from("nonexistent_model_for_test.onnx");
+        assert!(get_or_load_session(&missing, true).is_err());
+    }
+
+    #[test]
+    fn test_directml_session_load_order_no_panic() {
+        // 直接以 prefer_directml = true 触发首次 Session 加载（不预先调用 probe_directml_status 或 detect_anime_face_box），
+        // 验证不会在 ort::init_from 之前调用 ep::directml::api() 导致加载旧版系统 DLL 并 panic。
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let isnet = root.join("models").join("isnet_anime.onnx");
+        if isnet.is_file() && find_dll_in_search_paths("onnxruntime.dll").is_some() {
+            let (sess, tag) = get_or_load_session(&isnet, true)
+                .expect("isnet session should load cleanly via DirectML or CPU fallback");
+            assert!(!tag.is_empty());
+            assert!(sess.lock().is_ok());
+        } else {
+            let missing = PathBuf::from("nonexistent_directml_order_test.onnx");
+            assert!(get_or_load_session(&missing, true).is_err());
+        }
     }
 
     #[test]

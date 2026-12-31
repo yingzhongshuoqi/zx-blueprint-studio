@@ -402,8 +402,8 @@ fn segment_pure_rust(img: &RgbaImage, bg_mode: BgMode) -> (Vec<u8>, [u8; 3], Str
         let mut d_inf = vec![0.0f32; n];
 
         let (tol_euclid, tol_inf) = if is_near_white {
-            // 纯白底插画严防啃噬白发与眼白：仅将极纯白 (d_inf <= 8) 视为背景候选
-            ((inlier_std * 2.5 + 8.5).clamp(9.0, 13.0), 8.0f32)
+            // 纯白底插画严防啃噬白发与折纸白面：仅将极纯白 (d_inf <= 6.5) 且无冷灰/暗线隔断视为背景候选
+            ((inlier_std * 2.2 + 7.5).clamp(8.0, 11.5), 6.5f32)
         } else if is_near_black {
             ((inlier_std * 2.5 + 11.0).clamp(12.0, 18.0), 12.0f32)
         } else {
@@ -417,13 +417,20 @@ fn segment_pure_rust(img: &RgbaImage, bg_mode: BgMode) -> (Vec<u8>, [u8; 3], Str
             .enumerate()
             .for_each(|(i, (cb, di))| {
                 let o = i * 4;
-                let dr = raw[o] as f32 - bg_f[0];
-                let dg = raw[o + 1] as f32 - bg_f[1];
-                let db = raw[o + 2] as f32 - bg_f[2];
+                let r = raw[o] as f32;
+                let g = raw[o + 1] as f32;
+                let b = raw[o + 2] as f32;
+                let dr = r - bg_f[0];
+                let dg = g - bg_f[1];
+                let db = b - bg_f[2];
                 let dist2 = dr * dr + dg * dg + db * db;
                 let linf = dr.abs().max(dg.abs()).max(db.abs());
                 *di = linf;
-                *cb = dist2 <= tol_e2 && linf <= tol_inf;
+                // 白底折纸保护：冷灰/冰蓝折面 (b - r >= 4 且亮度 < 251) 严禁纳入背景候选
+                let is_cool_origami_facet = is_near_white
+                    && (b - r) >= 4.0
+                    && (0.299 * r + 0.587 * g + 0.114 * b) < 251.0;
+                *cb = !is_cool_origami_facet && dist2 <= tol_e2 && linf <= tol_inf;
             });
 
         let (labels, label_cnt) = connected_components_4(&cand_bg, w, h);
@@ -465,6 +472,7 @@ fn segment_pure_rust(img: &RgbaImage, bg_mode: BgMode) -> (Vec<u8>, [u8; 3], Str
             if !is_near_white
                 || label_area[l] * 100 >= n * 2
                 || border_touch_px[l] * 100 >= perim_total * 6
+                || border_touch_px[l] >= 28
                 || (touches_corner[l] && border_touch_px[l] >= 12)
             {
                 border_labels.insert(l as u32);
@@ -542,14 +550,43 @@ fn segment_pure_rust(img: &RgbaImage, bg_mode: BgMode) -> (Vec<u8>, [u8; 3], Str
                     }
 
                     let af = area as f64;
-                    let dr = (sr / af) as f32 - bg_f[0];
-                    let dg = (sg / af) as f32 - bg_f[1];
-                    let db = (sb / af) as f32 - bg_f[2];
+                    let mean_r = (sr / af) as f32;
+                    let mean_g = (sg / af) as f32;
+                    let mean_b = (sb / af) as f32;
+                    let dr = mean_r - bg_f[0];
+                    let dg = mean_g - bg_f[1];
+                    let db = mean_b - bg_f[2];
                     let mean_dist = (dr * dr + dg * dg + db * db).sqrt();
                     let chroma_bias = dr.max(dg).max(db) - dr.min(dg).min(db);
-                    if mean_dist > eps2.max(3.2) || chroma_bias > 1.35 {
+                    let max_chroma_bias = if is_near_white
+                        && mean_r >= 250.0
+                        && mean_g >= 250.0
+                        && mean_b >= 250.0
+                    {
+                        3.2
+                    } else {
+                        1.35
+                    };
+                    if mean_dist > eps2.max(3.6) || chroma_bias > max_chroma_bias {
                         continue;
                     }
+
+                    // 计算空腔内部亮度方差（纯白背景空腔内部方差极小，而白发/折纸有渐变纹理）
+                    let mean_lum = 0.299 * mean_r + 0.587 * mean_g + 0.114 * mean_b;
+                    let mut lum_var_sum = 0.0f64;
+                    for sy in 0..bh {
+                        for sx in 0..bw {
+                            if sub_mask[sy * bw + sx] {
+                                let o = ((y0 + sy) * w + (x0 + sx)) * 4;
+                                let lum = 0.299 * raw[o] as f32
+                                    + 0.587 * raw[o + 1] as f32
+                                    + 0.114 * raw[o + 2] as f32;
+                                let d = (lum - mean_lum) as f64;
+                                lum_var_sum += d * d;
+                            }
+                        }
+                    }
+                    let lum_var = (lum_var_sum / af) as f32;
 
                     let pure1 = (p1_cnt as f32) / (area as f32);
                     let pure2 = (p2_cnt as f32) / (area as f32);
@@ -670,15 +707,30 @@ fn segment_pure_rust(img: &RgbaImage, bg_mode: BgMode) -> (Vec<u8>, [u8; 3], Str
                     let hc_ratio = rim_high_contrast as f32 / rim_total.max(1) as f32;
                     let pastel_ratio = rim_pastel as f32 / rim_total.max(1) as f32;
                     let thick_dark_ratio = thick_dark as f32 / thick_total.max(1) as f32;
-                    let surrounded_by_wall = rim_total >= 24
-                        && ((hc_ratio >= 0.48 && pastel_ratio <= 0.36)
-                            || (cp1 >= 0.80
-                                && mean_dist <= 2.4
-                                && hc_ratio >= 0.24
-                                && thick_dark_ratio >= 0.18));
+                    // 对被高对比暗描边/深色前景块围合 (>=45%)、内部亮度方差极小且均值 RGB >= 250 的纯白封闭空腔放行镂空；
+                    // 否则若外沿存在大量浅蓝/冷灰柔和阴影 (pastel_ratio > 0.38)，保留为白发/折纸切面！
+                    let is_pure_white_flat_cavity = is_near_white
+                        && mean_r >= 250.0
+                        && mean_g >= 250.0
+                        && mean_b >= 250.0
+                        && (mean_b - mean_r).abs() <= 3.2
+                        && lum_var <= 6.5;
+                    let surrounded_by_wall = rim_total >= 20
+                        && ((is_pure_white_flat_cavity
+                            && cp1 >= 0.70
+                            && (hc_ratio >= 0.36
+                                || (hc_ratio >= 0.24 && thick_dark_ratio >= 0.18)))
+                            || (pastel_ratio <= 0.38
+                                && ((hc_ratio >= 0.48 && pastel_ratio <= 0.36)
+                                    || (cp1 >= 0.80
+                                        && mean_dist <= 2.4
+                                        && hc_ratio >= 0.24
+                                        && thick_dark_ratio >= 0.18))));
 
                     if surrounded_by_wall
-                        && ((pure1 >= 0.36 && pure2 >= 0.55) || (cp1 >= 0.65 && cp2 >= 0.80))
+                        && (is_pure_white_flat_cavity
+                            || (pure1 >= 0.36 && pure2 >= 0.55)
+                            || (cp1 >= 0.65 && cp2 >= 0.80))
                     {
                         for sy in 0..bh {
                             for sx in 0..bw {
@@ -698,9 +750,18 @@ fn segment_pure_rust(img: &RgbaImage, bg_mode: BgMode) -> (Vec<u8>, [u8; 3], Str
         let mut fg_mask = vec![0u8; n];
         if fg_cnt > 0 {
             let mut areas = vec![0usize; (fg_cnt + 1) as usize];
-            for &l in &fg_lbl {
+            let mut vivid_ornament_px = vec![0usize; (fg_cnt + 1) as usize];
+            for (i, &l) in fg_lbl.iter().enumerate() {
                 if l > 0 {
-                    areas[l as usize] += 1;
+                    let lu = l as usize;
+                    areas[lu] += 1;
+                    let o = i * 4;
+                    let dr = raw[o] as f32 - bg_f[0];
+                    let dg = raw[o + 1] as f32 - bg_f[1];
+                    let db = raw[o + 2] as f32 - bg_f[2];
+                    if dr * dr + dg * dg + db * db >= 40.0 * 40.0 {
+                        vivid_ornament_px[lu] += 1;
+                    }
                 }
             }
             let mut main_l = 0usize;
@@ -711,7 +772,7 @@ fn segment_pure_rust(img: &RgbaImage, bg_mode: BgMode) -> (Vec<u8>, [u8; 3], Str
                     main_l = l;
                 }
             }
-            // 计算距主连通域 <= 16px 的邻近保护区（保护紧邻主体的发丝/呆毛/配饰，剔除远离主体的背景散落装饰）
+            // 计算距主连通域 <= 16px 的邻近保护区（保护紧邻主体的发丝/呆毛/配饰，同时保留高对比独立装饰如粉白爱心）
             let mut near_main = vec![false; (fg_cnt + 1) as usize];
             if main_l > 0 && bg_mode == BgMode::Transparent && fg_cnt > 1 {
                 near_main[main_l] = true;
@@ -764,13 +825,19 @@ fn segment_pure_rust(img: &RgbaImage, bg_mode: BgMode) -> (Vec<u8>, [u8; 3], Str
             }
 
             let min_fg = ((n as f64) * 0.00015).round().max(32.0) as usize;
+            let min_ornament = ((n as f64) * 0.0004).round().max(96.0) as usize;
             for i in 0..n {
                 let l = fg_lbl[i] as usize;
-                if l > 0
-                    && areas[l] >= min_fg
-                    && (l == main_l || near_main[l] || areas[l] * 100 >= main_area * 6)
-                {
-                    fg_mask[i] = 255;
+                if l > 0 && areas[l] >= min_fg {
+                    let is_high_contrast_ornament = areas[l] >= min_ornament
+                        && vivid_ornament_px[l] * 100 >= areas[l] * 35;
+                    if l == main_l
+                        || near_main[l]
+                        || areas[l] * 100 >= main_area * 6
+                        || is_high_contrast_ornament
+                    {
+                        fg_mask[i] = 255;
+                    }
                 }
             }
         }
@@ -1102,13 +1169,13 @@ fn segment_gradient_studio_bg(img: &RgbaImage) -> Option<(Vec<u8>, Vec<[f32; 3]>
             main_l = l;
         }
     }
-    let min_ornament = ((n as f64) * 0.0005).round().max(120.0) as usize;
+    let min_ornament = ((n as f64) * 0.0004).round().max(96.0) as usize;
     let mut fg_mask = vec![0u8; n];
     for i in 0..n {
         let l = fg_lbl[i] as usize;
         if l == 0 { continue; }
         let keep_comp = l == main_l
-            || (areas[l] >= min_ornament && vivid_px[l] * 100 >= areas[l] * 55);
+            || (areas[l] >= min_ornament && vivid_px[l] * 100 >= areas[l] * 38);
         if keep_comp {
             fg_mask[i] = 255;
         }
@@ -1161,7 +1228,8 @@ fn decontaminate_fg_edges(img: &mut RgbaImage, fg_mask: &mut [u8], bg_rgb: [u8; 
 
     let bg_f = [bg_rgb[0] as f32, bg_rgb[1] as f32, bg_rgb[2] as f32];
     let is_near_white = bg_f[0].min(bg_f[1]).min(bg_f[2]) >= 238.0;
-    let fringe_tol2 = if is_near_white { 18.0f32 * 18.0 } else { 34.0f32 * 34.0 };
+    // 纯白底严禁啃噬 1px 冰白折纸边或白发边缘
+    let fringe_tol2 = if is_near_white { 5.5f32 * 5.5 } else { 34.0f32 * 34.0 };
 
     let orig_mask = fg_mask.to_vec();
     let mut rim1 = vec![false; n];
@@ -1187,9 +1255,15 @@ fn decontaminate_fg_edges(img: &mut RgbaImage, fg_mask: &mut [u8], bg_rgb: [u8; 
             continue;
         }
         let o = i * 4;
-        let dr = raw[o] as f32 - bg_f[0];
-        let dg = raw[o + 1] as f32 - bg_f[1];
-        let db = raw[o + 2] as f32 - bg_f[2];
+        let r = raw[o] as f32;
+        let g = raw[o + 1] as f32;
+        let b = raw[o + 2] as f32;
+        if is_near_white && (b - r) >= 3.0 {
+            continue;
+        }
+        let dr = r - bg_f[0];
+        let dg = g - bg_f[1];
+        let db = b - bg_f[2];
         if dr * dr + dg * dg + db * db < fringe_tol2 {
             fg_mask[i] = 0;
         }
@@ -1217,8 +1291,248 @@ pub fn extract_foreground_and_compose(
     let effective_model = onnx_matting_model.or(auto_model.as_deref());
 
     let (mut src_img, mut src_mask, bg_rgb, method) = if cfg.bg_mode == BgMode::Keep {
-        let (_, bg_u8, m) = segment_pure_rust(img, BgMode::Keep);
-        (img.clone(), vec![255u8; (src_w * src_h) as usize], bg_u8, m)
+        let mut clean = img.clone();
+        // 清理贴紧画布外框 0..32px 的高梯度暗细条与均匀拼接灰柱伪影（清除 0ebf15fc / whale 边缘黑/灰竖线，不影响真实背景）
+        if src_w >= 48 && src_h >= 48 {
+            let lum_at = |im: &RgbaImage, x: u32, y: u32| -> f32 {
+                let p = im.get_pixel(x, y).0;
+                0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32
+            };
+            let rgb_diff = |im: &RgbaImage, x1: u32, y1: u32, x2: u32, y2: u32| -> f32 {
+                let p1 = im.get_pixel(x1, y1).0;
+                let p2 = im.get_pixel(x2, y2).0;
+                let dr = p1[0] as f32 - p2[0] as f32;
+                let dg = p1[1] as f32 - p2[1] as f32;
+                let db = p1[2] as f32 - p2[2] as f32;
+                (dr * dr + dg * dg + db * db).sqrt()
+            };
+            let max_scan_x = 32u32.min(src_w / 6);
+            let max_scan_y = 32u32.min(src_h / 6);
+
+            // 探测左/右外框 0..32px 均匀低方差拼接灰柱并外推清理（严格要求 is_uniform_strip + 稳定参考列，禁止误伤深底前景）
+            for from_left in [true, false] {
+                let samples = (src_h / 6).max(20);
+                let mut col_std = vec![255.0f32; (max_scan_x + 1) as usize];
+                let mut col_sat = vec![255.0f32; (max_scan_x + 1) as usize];
+                let mut col_lum = vec![0.0f32; (max_scan_x + 1) as usize];
+                let mut col_mean_rgb = vec![[0.0f32; 3]; (max_scan_x + 1) as usize];
+                for d in 0..=max_scan_x {
+                    let cx = if from_left { d } else { src_w - 1 - d };
+                    let mut lums = Vec::with_capacity(samples as usize);
+                    let mut sat_sum = 0.0f32;
+                    let (mut sr, mut sg, mut sb) = (0.0f32, 0.0f32, 0.0f32);
+                    for s in 0..samples {
+                        let y = (s * src_h / samples).min(src_h - 1);
+                        let p = clean.get_pixel(cx, y).0;
+                        let lum = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+                        let sat = (p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2])) as f32;
+                        lums.push(lum);
+                        sat_sum += sat;
+                        sr += p[0] as f32;
+                        sg += p[1] as f32;
+                        sb += p[2] as f32;
+                    }
+                    let cnt = lums.len().max(1) as f32;
+                    let mean_l = lums.iter().sum::<f32>() / cnt;
+                    let var_l = lums.iter().map(|&v| (v - mean_l) * (v - mean_l)).sum::<f32>() / cnt;
+                    col_std[d as usize] = var_l.sqrt();
+                    col_sat[d as usize] = sat_sum / cnt;
+                    col_lum[d as usize] = mean_l;
+                    col_mean_rgb[d as usize] = [sr / cnt, sg / cnt, sb / cnt];
+                }
+
+                let mut best_k = 0u32;
+                for k in 1..=max_scan_x {
+                    let ref_x = if from_left {
+                        (k + 2).min(src_w - 1)
+                    } else {
+                        src_w.saturating_sub(1 + k + 2)
+                    };
+                    let ref_inner_x = if from_left {
+                        (ref_x + 3).min(src_w - 1)
+                    } else {
+                        ref_x.saturating_sub(3)
+                    };
+                    let edge_x = if from_left { 0 } else { src_w - 1 };
+                    let inner_edge_x = if from_left { k - 1 } else { src_w - k };
+
+                    let mut ref_lums = Vec::with_capacity(samples as usize);
+                    let mut seam_diff_hits = 0usize;
+                    let mut seam_inner_hits = 0usize;
+                    let mut ref_stable_hits = 0usize;
+                    for s in 0..samples {
+                        let y = (s * src_h / samples).min(src_h - 1);
+                        ref_lums.push(lum_at(&clean, ref_x, y));
+                        if rgb_diff(&clean, edge_x, y, ref_x, y) >= 18.0 {
+                            seam_diff_hits += 1;
+                        }
+                        if rgb_diff(&clean, inner_edge_x, y, ref_x, y) >= 18.0 {
+                            seam_inner_hits += 1;
+                        }
+                        if rgb_diff(&clean, ref_x, y, ref_inner_x, y) <= 24.0 {
+                            ref_stable_hits += 1;
+                        }
+                    }
+                    let ref_mean_l = ref_lums.iter().sum::<f32>() / ref_lums.len().max(1) as f32;
+                    let ref_std = (ref_lums
+                        .iter()
+                        .map(|&v| (v - ref_mean_l) * (v - ref_mean_l))
+                        .sum::<f32>()
+                        / ref_lums.len().max(1) as f32)
+                        .sqrt();
+                    let strip_consistent = (0..k as usize).all(|d| {
+                        let dr = col_mean_rgb[d][0] - col_mean_rgb[0][0];
+                        let dg = col_mean_rgb[d][1] - col_mean_rgb[0][1];
+                        let db = col_mean_rgb[d][2] - col_mean_rgb[0][2];
+                        col_std[d] <= 12.0
+                            && (col_sat[d] <= 32.0 || col_lum[d] < 135.0)
+                            && (dr * dr + dg * dg + db * db).sqrt() <= 16.0
+                    });
+                    let is_uniform_strip = strip_consistent
+                        && ref_std <= 18.0
+                        && ref_stable_hits * 100 >= samples as usize * 80
+                        && seam_diff_hits * 100 >= samples as usize * 55
+                        && seam_inner_hits * 100 >= samples as usize * 50;
+                    if is_uniform_strip {
+                        best_k = k;
+                    }
+                }
+                if best_k > 0 {
+                    let ref_x = if from_left {
+                        (best_k + 2).min(src_w - 1)
+                    } else {
+                        src_w.saturating_sub(1 + best_k + 2)
+                    };
+                    let fill_end = (best_k + 1).min(max_scan_x + 1);
+                    for y in 0..src_h {
+                        let ref_px = *clean.get_pixel(ref_x, y);
+                        for d in 0..=fill_end {
+                            let ex = if from_left { d } else { src_w - 1 - d };
+                            let p = clean.get_pixel(ex, y).0;
+                            let le = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+                            let sat = (p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2])) as f32;
+                            let diff = rgb_diff(&clean, ex, y, ref_x, y);
+                            if diff >= 14.0 && (sat <= 36.0 || le < 135.0) {
+                                clean.put_pixel(ex, y, ref_px);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 探测上/下外框 0..32px 均匀低方差拼接灰条并外推清理（严格要求 is_uniform_strip + 稳定参考行）
+            for from_top in [true, false] {
+                let samples = (src_w / 6).max(20);
+                let mut row_std = vec![255.0f32; (max_scan_y + 1) as usize];
+                let mut row_sat = vec![255.0f32; (max_scan_y + 1) as usize];
+                let mut row_lum = vec![0.0f32; (max_scan_y + 1) as usize];
+                let mut row_mean_rgb = vec![[0.0f32; 3]; (max_scan_y + 1) as usize];
+                for d in 0..=max_scan_y {
+                    let cy = if from_top { d } else { src_h - 1 - d };
+                    let mut lums = Vec::with_capacity(samples as usize);
+                    let mut sat_sum = 0.0f32;
+                    let (mut sr, mut sg, mut sb) = (0.0f32, 0.0f32, 0.0f32);
+                    for s in 0..samples {
+                        let x = (s * src_w / samples).min(src_w - 1);
+                        let p = clean.get_pixel(x, cy).0;
+                        let lum = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+                        let sat = (p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2])) as f32;
+                        lums.push(lum);
+                        sat_sum += sat;
+                        sr += p[0] as f32;
+                        sg += p[1] as f32;
+                        sb += p[2] as f32;
+                    }
+                    let cnt = lums.len().max(1) as f32;
+                    let mean_l = lums.iter().sum::<f32>() / cnt;
+                    let var_l = lums.iter().map(|&v| (v - mean_l) * (v - mean_l)).sum::<f32>() / cnt;
+                    row_std[d as usize] = var_l.sqrt();
+                    row_sat[d as usize] = sat_sum / cnt;
+                    row_lum[d as usize] = mean_l;
+                    row_mean_rgb[d as usize] = [sr / cnt, sg / cnt, sb / cnt];
+                }
+
+                let mut best_k = 0u32;
+                for k in 1..=max_scan_y {
+                    let ref_y = if from_top {
+                        (k + 2).min(src_h - 1)
+                    } else {
+                        src_h.saturating_sub(1 + k + 2)
+                    };
+                    let ref_inner_y = if from_top {
+                        (ref_y + 3).min(src_h - 1)
+                    } else {
+                        ref_y.saturating_sub(3)
+                    };
+                    let edge_y = if from_top { 0 } else { src_h - 1 };
+                    let inner_edge_y = if from_top { k - 1 } else { src_h - k };
+
+                    let mut ref_lums = Vec::with_capacity(samples as usize);
+                    let mut seam_diff_hits = 0usize;
+                    let mut seam_inner_hits = 0usize;
+                    let mut ref_stable_hits = 0usize;
+                    for s in 0..samples {
+                        let x = (s * src_w / samples).min(src_w - 1);
+                        ref_lums.push(lum_at(&clean, x, ref_y));
+                        if rgb_diff(&clean, x, edge_y, x, ref_y) >= 18.0 {
+                            seam_diff_hits += 1;
+                        }
+                        if rgb_diff(&clean, x, inner_edge_y, x, ref_y) >= 18.0 {
+                            seam_inner_hits += 1;
+                        }
+                        if rgb_diff(&clean, x, ref_y, x, ref_inner_y) <= 24.0 {
+                            ref_stable_hits += 1;
+                        }
+                    }
+                    let ref_mean_l = ref_lums.iter().sum::<f32>() / ref_lums.len().max(1) as f32;
+                    let ref_std = (ref_lums
+                        .iter()
+                        .map(|&v| (v - ref_mean_l) * (v - ref_mean_l))
+                        .sum::<f32>()
+                        / ref_lums.len().max(1) as f32)
+                        .sqrt();
+                    let strip_consistent = (0..k as usize).all(|d| {
+                        let dr = row_mean_rgb[d][0] - row_mean_rgb[0][0];
+                        let dg = row_mean_rgb[d][1] - row_mean_rgb[0][1];
+                        let db = row_mean_rgb[d][2] - row_mean_rgb[0][2];
+                        row_std[d] <= 12.0
+                            && (row_sat[d] <= 32.0 || row_lum[d] < 135.0)
+                            && (dr * dr + dg * dg + db * db).sqrt() <= 16.0
+                    });
+                    let is_uniform_strip = strip_consistent
+                        && ref_std <= 18.0
+                        && ref_stable_hits * 100 >= samples as usize * 80
+                        && seam_diff_hits * 100 >= samples as usize * 55
+                        && seam_inner_hits * 100 >= samples as usize * 50;
+                    if is_uniform_strip {
+                        best_k = k;
+                    }
+                }
+                if best_k > 0 {
+                    let ref_y = if from_top {
+                        (best_k + 2).min(src_h - 1)
+                    } else {
+                        src_h.saturating_sub(1 + best_k + 2)
+                    };
+                    let fill_end = (best_k + 1).min(max_scan_y + 1);
+                    for x in 0..src_w {
+                        let ref_px = *clean.get_pixel(x, ref_y);
+                        for d in 0..=fill_end {
+                            let ey = if from_top { d } else { src_h - 1 - d };
+                            let p = clean.get_pixel(x, ey).0;
+                            let le = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+                            let sat = (p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2])) as f32;
+                            let diff = rgb_diff(&clean, x, ey, x, ref_y);
+                            if diff >= 14.0 && (sat <= 36.0 || le < 135.0) {
+                                clean.put_pixel(x, ey, ref_px);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let (_, bg_u8, m) = segment_pure_rust(&clean, BgMode::Keep);
+        (clean, vec![255u8; (src_w * src_h) as usize], bg_u8, m)
     } else if has_meaningful_alpha(img) {
         let m: Vec<u8> = img.as_raw().chunks_exact(4).map(|p| p[3]).collect();
         (img.clone(), m, [238, 247, 242], "source_alpha".to_string())

@@ -803,6 +803,185 @@ pub fn clamp_sticker(s: &mut Sticker) {
     }
 }
 
+/// 判定贴纸是否为 100% 纯实色（非半透明混色）。
+#[inline]
+pub fn is_solid_sticker(s: &Sticker) -> bool {
+    s.transparency >= 100
+}
+
+/// 判定是否为官方 V1 默认 20 色 PasterId。
+#[inline]
+pub fn is_official_palette_id(paster_id: i32) -> bool {
+    paster_id_to_index(paster_id).is_some()
+}
+
+/// 判定是否为官方 8 种形状 ID（361360..=361367）。
+#[inline]
+pub fn is_official_shape_id(shape_id: i32) -> bool {
+    (361360..=361367).contains(&shape_id)
+}
+
+/// 统计贴纸序列中 8 种官方形状（索引 0..8）各自的数量分布。
+pub fn shape_distribution_counts(stickers: &[Sticker]) -> [usize; 8] {
+    let mut counts = [0usize; 8];
+    for s in stickers {
+        if let Some(idx) = shape_id_to_index(s.shape_id) {
+            counts[idx] += 1;
+        }
+    }
+    counts
+}
+
+/// 将任意角度归一化至 `[0, 359]`。
+#[inline]
+pub fn normalize_rotation(rot_deg: i32) -> i32 {
+    rot_deg.rem_euclid(360)
+}
+
+/// 计算尺寸为 `size_x × size_y` 的贴纸旋转 `rot_deg` 度后的轴对齐包围盒宽高 `(aabb_w, aabb_h)`。
+#[inline]
+pub fn rotated_aabb_size(size_x: f64, size_y: f64, rot_deg: i32) -> (f64, f64) {
+    let rad = (normalize_rotation(rot_deg) as f64) * PI / 180.0;
+    let c = rad.cos().abs();
+    let s = rad.sin().abs();
+    (c * size_x + s * size_y, s * size_x + c * size_y)
+}
+
+/// 将 sRGB (`[0..255]`) 转换为标准 D65 CIELAB `[L*, a*, b*]`。
+pub fn rgb_to_lab(rgb: [u8; 3]) -> [f64; 3] {
+    let to_lin = |c: u8| -> f64 {
+        let s = c as f64 / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let r = to_lin(rgb[0]);
+    let g = to_lin(rgb[1]);
+    let b = to_lin(rgb[2]);
+
+    // sRGB D65 -> XYZ (normalized to D65 white point: Xn=0.95047, Yn=1.00000, Zn=1.08883)
+    let x = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047;
+    let y = 0.2126729 * r + 0.7151522 * g + 0.0721750 * b;
+    let z = (0.0193339 * r + 0.1191920 * g + 0.9503041 * b) / 1.08883;
+
+    let f = |t: f64| -> f64 {
+        if t > 216.0 / 24389.0 {
+            t.cbrt()
+        } else {
+            (24389.0 / 27.0 * t + 16.0) / 116.0
+        }
+    };
+    let fx = f(x);
+    let fy = f(y);
+    let fz = f(z);
+    [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+}
+
+/// 标准 CIEDE2000 色差 (`kL = kC = kH = 1.0`)。
+pub fn delta_e2000_lab(lab1: [f64; 3], lab2: [f64; 3]) -> f64 {
+    let [l1, a1, b1] = lab1;
+    let [l2, a2, b2] = lab2;
+
+    let c1 = a1.hypot(b1);
+    let c2 = a2.hypot(b2);
+    let c_bar = 0.5 * (c1 + c2);
+    let c_bar7 = c_bar.powi(7);
+    let p25_7 = 25.0f64.powi(7);
+    let g = 0.5 * (1.0 - (c_bar7 / (c_bar7 + p25_7)).sqrt());
+
+    let a1_p = (1.0 + g) * a1;
+    let a2_p = (1.0 + g) * a2;
+    let c1_p = a1_p.hypot(b1);
+    let c2_p = a2_p.hypot(b2);
+
+    let h_prime = |ap: f64, b: f64| -> f64 {
+        if ap == 0.0 && b == 0.0 {
+            0.0
+        } else {
+            let deg = b.atan2(ap).to_degrees();
+            if deg < 0.0 { deg + 360.0 } else { deg }
+        }
+    };
+    let h1_p = h_prime(a1_p, b1);
+    let h2_p = h_prime(a2_p, b2);
+
+    let d_lp = l2 - l1;
+    let d_cp = c2_p - c1_p;
+
+    let d_hp_deg = if c1_p * c2_p == 0.0 {
+        0.0
+    } else {
+        let diff = h2_p - h1_p;
+        if diff.abs() <= 180.0 {
+            diff
+        } else if diff > 180.0 {
+            diff - 360.0
+        } else {
+            diff + 360.0
+        }
+    };
+    let d_hp = 2.0 * (c1_p * c2_p).sqrt() * (d_hp_deg * 0.5).to_radians().sin();
+
+    let l_bar_p = 0.5 * (l1 + l2);
+    let c_bar_p = 0.5 * (c1_p + c2_p);
+
+    let h_bar_p = if c1_p * c2_p == 0.0 {
+        h1_p + h2_p
+    } else if (h1_p - h2_p).abs() <= 180.0 {
+        0.5 * (h1_p + h2_p)
+    } else if h1_p + h2_p < 360.0 {
+        0.5 * (h1_p + h2_p + 360.0)
+    } else {
+        0.5 * (h1_p + h2_p - 360.0)
+    };
+
+    let t = 1.0
+        - 0.17 * (h_bar_p - 30.0).to_radians().cos()
+        + 0.24 * (2.0 * h_bar_p).to_radians().cos()
+        + 0.32 * (3.0 * h_bar_p + 6.0).to_radians().cos()
+        - 0.20 * (4.0 * h_bar_p - 63.0).to_radians().cos();
+
+    let d_theta = 30.0 * (-((h_bar_p - 275.0) / 25.0).powi(2)).exp();
+    let c_bar_p7 = c_bar_p.powi(7);
+    let r_c = 2.0 * (c_bar_p7 / (c_bar_p7 + p25_7)).sqrt();
+    let l_term = (l_bar_p - 50.0).powi(2);
+    let s_l = 1.0 + (0.015 * l_term) / (20.0 + l_term).sqrt();
+    let s_c = 1.0 + 0.045 * c_bar_p;
+    let s_h = 1.0 + 0.015 * c_bar_p * t;
+    let r_t = -(2.0 * d_theta).to_radians().sin() * r_c;
+
+    let dl = d_lp / s_l;
+    let dc = d_cp / s_c;
+    let dh = d_hp / s_h;
+    (dl * dl + dc * dc + dh * dh + r_t * dc * dh).max(0.0).sqrt()
+}
+
+/// 计算两个 sRGB 像素的 CIEDE2000 感知色差。
+#[inline]
+pub fn delta_e2000(rgb_a: [u8; 3], rgb_b: [u8; 3]) -> f64 {
+    if rgb_a == rgb_b {
+        return 0.0;
+    }
+    delta_e2000_lab(rgb_to_lab(rgb_a), rgb_to_lab(rgb_b))
+}
+
+/// 按 CIEDE2000 感知色差从官方 20 色中寻找最接近的纯实色索引 (`0..20`)。
+pub fn find_nearest_palette_idx_lab(rgb: [u8; 3]) -> usize {
+    let lab = rgb_to_lab(rgb);
+    let mut best_i = 0usize;
+    let mut best_d = f64::MAX;
+    for (i, &c) in PALETTE_RGB.iter().enumerate() {
+        let d = delta_e2000_lab(lab, rgb_to_lab(c));
+        if d < best_d {
+            best_d = d;
+            best_i = i;
+        }
+    }
+    best_i
+}
+
 /// 将一组平滑主体图形做同心等距外扩 `expand_px`，生成严格合法且不越界的描边/模切底形列表。
 ///
 /// 针对不同官方形状的归一化跨度自动补偿 X/Y 扩展量（例如梯形/平行四边形/六边形/三角形），
@@ -955,5 +1134,42 @@ mod tests {
         for s in &double {
             assert!(sticker_bounds_valid(s));
         }
+    }
+
+    #[test]
+    fn test_solid_rotation_and_ciede2000_helpers() {
+        let s_solid = Sticker::new_centered(SHAPE_RECT, 364341, 200.0, 200.0, 40.0, 20.0, -30, 100);
+        let s_trans = Sticker::new_centered(SHAPE_RECT, 364341, 200.0, 200.0, 40.0, 20.0, 0, 50);
+        assert!(is_solid_sticker(&s_solid));
+        assert!(!is_solid_sticker(&s_trans));
+        assert_eq!(normalize_rotation(-30), 330);
+        assert_eq!(s_solid.rotation, 330);
+
+        let (aw, ah) = rotated_aabb_size(100.0, 50.0, 90);
+        assert!((aw - 50.0).abs() < 1e-6 && (ah - 100.0).abs() < 1e-6);
+
+        // Sharma et al. (2005) 标准 CIEDE2000 基准测试对
+        assert!((delta_e2000_lab([50.0, 2.6772, -79.7751], [50.0, 0.0, -82.7485]) - 2.0425).abs() < 1e-3);
+        assert!((delta_e2000_lab([50.0, 3.1571, -77.2803], [50.0, 0.0, -82.7485]) - 2.8615).abs() < 1e-3);
+        assert_eq!(delta_e2000([238, 247, 242], [238, 247, 242]), 0.0);
+        assert_eq!(PALETTE_IDS[find_nearest_palette_idx_lab([238, 247, 242])], 364341);
+    }
+
+    #[test]
+    fn test_official_id_checks_and_shape_distribution() {
+        assert!(is_official_palette_id(364341));
+        assert!(!is_official_palette_id(999999));
+        assert!(is_official_shape_id(SHAPE_ELLIPSE));
+        assert!(!is_official_shape_id(123456));
+
+        let stickers = vec![
+            Sticker::new_centered(SHAPE_ELLIPSE, 364341, 200.0, 200.0, 40.0, 40.0, 0, 100),
+            Sticker::new_centered(SHAPE_ELLIPSE, 364335, 240.0, 200.0, 40.0, 40.0, 0, 100),
+            Sticker::new_centered(SHAPE_TRIANGLE, 354530, 300.0, 200.0, 40.0, 40.0, 0, 100),
+        ];
+        let dist = shape_distribution_counts(&stickers);
+        assert_eq!(dist[2], 2); // 椭圆
+        assert_eq!(dist[1], 1); // 等腰三角形
+        assert_eq!(dist.iter().sum::<usize>(), 3);
     }
 }

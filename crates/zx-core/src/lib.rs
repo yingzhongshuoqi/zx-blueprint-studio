@@ -12,7 +12,10 @@ pub mod purifier;
 pub mod renderer;
 pub mod templates;
 
-pub use audit::{audit_blueprint, discover_game_blueprint_dirs, AuditItem, AuditReport, AuditStatus};
+pub use audit::{
+    audit_blueprint, discover_game_blueprint_dirs, evaluate_human_craft_metrics, AuditItem,
+    AuditReport, AuditStatus, HumanCraftMetrics,
+};
 pub use codec::{
     decode_v1, decode_v1_from_file, encode_v1, encode_v1_to_file, format_decimal_v1, verify_v1,
     BlueprintDoc, CodecError, ModuleEntry,

@@ -2,8 +2,8 @@
 //!
 //! 优先调用 DirectML `HRNet` 动漫五官模型（已下载时），未下载则使用纯 Rust 动漫肤色聚类
 //! + 脸部对比能量峰值探测（兼容歪头、折纸风、赛璐璐特写与写实肖像）。
-//! 随后通过 T-junction 轮廓包含关系 + 语义 Z 阶 DAG 拓扑排序，生成严格前后顺序 `Z1..Z9`
-//! 及每层三态掩码 `(M_in, M_free, M_out)`。
+//! 随后通过 T-junction 轮廓包含关系 + 语义 Z 阶 DAG 拓扑排序，生成严格由底向面 `L0..L4` (`z_tier ∈ 0..=4`)
+//! 遮挡次序及每层三态掩码 `(M_in, M_free, M_out)`。
 
 use crate::cel_compiler::CelDraft;
 use image::RgbaImage;
@@ -29,9 +29,17 @@ pub struct FaceFeatures {
 pub struct LayerPlan {
     pub region_id: usize,
     pub group: SemanticGroup,
+    /// 严格映射 `L0..L4`:
+    /// `0` = L0 背景与多层次装饰带,
+    /// `1` = L1 后景大块结构与剪影铺底（后发/躯干/贴纸外框）,
+    /// `2` = L2 脸颈皮肤底形与明暗二分,
+    /// `3` = L3 五官、前发与主轮廓细节,
+    /// `4` = L4 顶层高光、锐利眉线与前景收束框
     pub z_tier: u8,
     pub z_order: usize,
     pub has_dark_border: bool,
+    #[serde(default)]
+    pub angularity: f32,
 }
 
 /// 完整语义 Z 轴分层计划。
@@ -674,11 +682,20 @@ pub fn plan_depth_order(draft: &CelDraft) -> DepthPlan {
     let w = CANVAS_W as usize;
     let h = CANVAS_H as usize;
 
-    // 1. 统计区域边界邻接长度、背景接触边长 & 是否被暗线稿包围
+    // 1. 统计区域边界邻接长度、背景接触边长、外/内侧周长占比 & 是否被暗线稿包围
     let mut adj: Vec<HashMap<usize, usize>> = vec![HashMap::new(); n_reg];
     let mut perim = vec![0usize; n_reg];
     let mut bg_touch_px = vec![0usize; n_reg];
     let mut dark_border_px = vec![0usize; n_reg];
+    let mut outer_perim_px = vec![0usize; n_reg];
+    let mut outer_bg_px = vec![0usize; n_reg];
+    let mut inner_perim_px = vec![0usize; n_reg];
+    let mut inner_dark_px = vec![0usize; n_reg];
+    let mut touch_l_px = vec![0usize; n_reg];
+    let mut touch_r_px = vec![0usize; n_reg];
+    let mut touch_t_px = vec![0usize; n_reg];
+    let fg_cx = 0.5 * (draft.fg_bbox[0] + draft.fg_bbox[2]) as f64;
+    let fg_cy = 0.5 * (draft.fg_bbox[1] + draft.fg_bbox[3]) as f64;
 
     for y in 0..h {
         for x in 0..w {
@@ -688,6 +705,15 @@ pub fn plan_depth_order(draft: &CelDraft) -> DepthPlan {
                 continue;
             }
             let ru = r as usize;
+            if (x as u32) <= draft.fg_bbox[0] + 1 {
+                touch_l_px[ru] += 1;
+            }
+            if (x as u32) + 1 >= draft.fg_bbox[2] {
+                touch_r_px[ru] += 1;
+            }
+            if (y as u32) <= draft.fg_bbox[1] + 1 {
+                touch_t_px[ru] += 1;
+            }
             let mut is_edge = false;
             for nb_idx in [
                 if x + 1 < w { Some(idx + 1) } else { None },
@@ -701,6 +727,18 @@ pub fn plan_depth_order(draft: &CelDraft) -> DepthPlan {
                 let nr = draft.label_map[nb_idx];
                 if nr != r {
                     is_edge = true;
+                    let nx = (nb_idx % w) as f64;
+                    let ny = (nb_idx / w) as f64;
+                    let radial_dot =
+                        (nx - x as f64) * (x as f64 - fg_cx) + (ny - y as f64) * (y as f64 - fg_cy);
+                    if radial_dot > 0.0 {
+                        outer_perim_px[ru] += 1;
+                        if nr < 0 {
+                            outer_bg_px[ru] += 1;
+                        }
+                    } else {
+                        inner_perim_px[ru] += 1;
+                    }
                     if nr < 0 {
                         bg_touch_px[ru] += 1;
                     } else {
@@ -708,6 +746,9 @@ pub fn plan_depth_order(draft: &CelDraft) -> DepthPlan {
                         *adj[ru].entry(nru).or_insert(0) += 1;
                         if draft.regions[nru].is_lineart || draft.lineart_mask[nb_idx] >= 110 {
                             dark_border_px[ru] += 1;
+                            if radial_dot <= 0.0 {
+                                inner_dark_px[ru] += 1;
+                            }
                             // 跨越 4~7px 粗描边探测真实包围邻居（使带粗黑边的卡比/小樱/Q版芙宁娜也能 100% 精准识别包含层级！）
                             let dx = (nb_idx % w) as i32 - x as i32;
                             let dy = (nb_idx / w) as i32 - y as i32;
@@ -732,27 +773,94 @@ pub fn plan_depth_order(draft: &CelDraft) -> DepthPlan {
         }
     }
 
-    // 预识别海报超大纯色底 ID（供判定背景接触型自带白色模切环！）
-    let poster_bg_id: Option<usize> = if draft.bg_mode == crate::matting::BgMode::Keep {
-        draft
-            .regions
-            .iter()
-            .enumerate()
-            .filter(|(_, reg)| {
-                let touches = (reg.bbox[0] <= draft.fg_bbox[0] + 3) as u8
-                    + (reg.bbox[1] <= draft.fg_bbox[1] + 3) as u8
-                    + (reg.bbox[2] + 3 >= draft.fg_bbox[2]) as u8
-                    + (reg.bbox[3] + 3 >= draft.fg_bbox[3]) as u8;
-                !reg.is_lineart && reg.area >= 140_000 && touches >= 2
-            })
-            .max_by_key(|(_, reg)| reg.area)
-            .map(|(i, _)| i)
-    } else {
-        None
-    };
+    // 预识别 Keep 模式下多层次背景带（超大背景底、渐变横竖条、彩虹条带、外围装饰弧环与射线）
+    let mut keep_bg_band = vec![false; n_reg];
+    let mut poster_bg_id: Option<usize> = None;
+    if draft.bg_mode == crate::matting::BgMode::Keep {
+        let mut best_bg_area = 0usize;
+        let fbox_opt = draft.face.as_ref().map(|f| f.face_box);
+        for (i, reg) in draft.regions.iter().enumerate() {
+            let bw_r = reg.bbox[2].saturating_sub(reg.bbox[0]);
+            let bh_r = reg.bbox[3].saturating_sub(reg.bbox[1]);
+            let touch_l = reg.bbox[0] <= draft.fg_bbox[0] + 4;
+            let touch_r = reg.bbox[2] + 4 >= draft.fg_bbox[2];
+            let touch_t = reg.bbox[1] <= draft.fg_bbox[1] + 4;
+            let touch_b = reg.bbox[3] + 4 >= draft.fg_bbox[3];
+            let touches = (touch_l as u8) + (touch_r as u8) + (touch_t as u8) + (touch_b as u8);
+            let encloses_face = fbox_opt
+                .map(|[fx0, fy0, fx1, fy1]| {
+                    reg.bbox[0] <= fx0 && reg.bbox[1] <= fy0 && reg.bbox[2] >= fx1 && reg.bbox[3] >= fy1
+                })
+                .unwrap_or(false);
+            let overlaps_face = fbox_opt
+                .map(|[fx0, fy0, fx1, fy1]| {
+                    reg.bbox[2] > fx0 && reg.bbox[0] < fx1 && reg.bbox[3] > fy0 && reg.bbox[1] < fy1
+                })
+                .unwrap_or(false);
+            let bbox_fill = reg.area as f64 / (bw_r.max(1) as f64 * bh_r.max(1) as f64);
 
-    // 2. 分配语义 Z 阶 (Z0 背景底 -> Z1..Z8 前景层次)
-    let mut z_tiers = vec![2u8; n_reg];
+            if !reg.is_lineart && reg.area >= 120_000 && touches >= 2 && reg.area > best_bg_area {
+                best_bg_area = reg.area;
+                poster_bg_id = Some(i);
+            }
+
+            let edge_attach_ratio = (touch_l_px[i] as f64 / bh_r.max(1) as f64)
+                .max(touch_r_px[i] as f64 / bh_r.max(1) as f64)
+                .max(touch_t_px[i] as f64 / bw_r.max(1) as f64);
+            let is_split_sky_or_rainbow = !overlaps_face
+                && reg.slot != ColorSlot::HairBase
+                && (touch_l || touch_r || touch_t)
+                && ((touch_t && (touch_l || touch_r))
+                    || (bh_r <= CANVAS_H * 42 / 100
+                        && touches >= 1
+                        && edge_attach_ratio >= 0.35
+                        && reg.area >= 1_200));
+
+            let is_stripe_or_arc = !reg.is_lineart
+                && reg.slot != ColorSlot::Skin
+                && reg.slot != ColorSlot::Eyes
+                && !encloses_face
+                && ((touch_l && touch_r && bh_r <= CANVAS_H / 2)
+                    || (touch_t && touch_b && bw_r <= CANVAS_W / 2)
+                    || (touches >= 1
+                        && (bw_r >= CANVAS_W * 45 / 100 || bh_r >= CANVAS_H * 45 / 100)
+                        && bbox_fill >= 0.40)
+                    || (touches >= 1 && bbox_fill <= 0.45 && reg.area >= 1_200)
+                    || is_split_sky_or_rainbow);
+            if reg.is_bg_band || reg.slot == ColorSlot::Background || is_stripe_or_arc {
+                keep_bg_band[i] = true;
+            }
+        }
+        if let Some(pid) = poster_bg_id {
+            keep_bg_band[pid] = true;
+        }
+        // 二次扩散：若某外围小块（如感叹号射线、外围星点/弧环）几乎完全被 L0 背景带包裹且不侵入脸部核心，亦纳入 L0 背景装饰
+        for (i, reg) in draft.regions.iter().enumerate() {
+            if keep_bg_band[i] || reg.is_lineart || reg.slot == ColorSlot::Skin || reg.slot == ColorSlot::Eyes {
+                continue;
+            }
+            let overlaps_face = fbox_opt
+                .map(|[fx0, fy0, fx1, fy1]| {
+                    reg.bbox[2] > fx0 && reg.bbox[0] < fx1 && reg.bbox[3] > fy0 && reg.bbox[1] < fy1
+                })
+                .unwrap_or(false);
+            if overlaps_face || reg.area >= 60_000 {
+                continue;
+            }
+            let bg_adj: usize = adj[i]
+                .iter()
+                .filter(|&(&nb, _)| keep_bg_band[nb])
+                .map(|(_, &c)| c)
+                .sum();
+            let total_adj: usize = adj[i].values().sum::<usize>().max(perim[i]).max(1);
+            if bg_adj * 100 >= total_adj * 72 {
+                keep_bg_band[i] = true;
+            }
+        }
+    }
+
+    // 2. 分配严格 L0..L4 (`0..=4`) 由底向面语义层级
+    let mut z_tiers = vec![1u8; n_reg];
     let mut groups = vec![SemanticGroup::Outfit; n_reg];
     let fbox = draft.face.as_ref().map(|f| f.face_box);
 
@@ -772,32 +880,43 @@ pub fn plan_depth_order(draft: &CelDraft) -> DepthPlan {
         let bw = reg.bbox[2].saturating_sub(reg.bbox[0]).max(1) as f64;
         let bh = reg.bbox[3].saturating_sub(reg.bbox[1]).max(1) as f64;
         let bbox_fill = reg.area as f64 / (bw * bh);
-        let outer_bg_contact = bg_touch_px[r]
-            + poster_bg_id.and_then(|bid| adj[r].get(&bid).copied()).unwrap_or(0);
-        let touches_outer_bg_strongly = outer_bg_contact * 100 >= perim[r].max(1) * 26;
+        let avg_ring_thickness = 2.0 * (reg.area as f64) / (perim[r].max(1) as f64);
+        let encloses_full_subject = reg.bbox[0] <= draft.fg_bbox[0] + 6
+            && reg.bbox[1] <= draft.fg_bbox[1] + 6
+            && reg.bbox[2] + 6 >= draft.fg_bbox[2]
+            && reg.bbox[3] + 6 >= draft.fg_bbox[3]
+            && (fbox.is_none() || encloses_face);
+        let outer_bg_ratio = outer_bg_px[r] as f64 / (outer_perim_px[r].max(1) as f64);
+        let inner_dark_ratio = inner_dark_px[r] as f64 / (inner_perim_px[r].max(1) as f64);
         let is_pink_rgb = rec.rgb[0] >= 200
             && (rec.rgb[0] as i32 - rec.rgb[1] as i32) >= 18
             && (rec.rgb[0] as i32 - rec.rgb[2] as i32) >= 14;
-        // 真正的自带模切外环特征：包裹脸部 + 外沿直接接触外部背景/海报天空 + 空心薄环形态（fill <= 0.38）！
-        // 严禁把位于暗线稿与粉边内部的实心白发（外沿不碰背景！）误判为 Frame！
-        let is_white_or_pink_outer_frame = !reg.is_lineart
+        // 真正的自带模切外环铁律（严防白发误判为 Frame）：
+        // ① BgMode != Keep；② 非 HairBase/HairShadow；
+        // ③ 环体平均厚度 <= 26px、包围全部主躯干与头部，且外侧 >= 85% 接触透明背景、内侧由深色轮廓线隔开。
+        let is_white_or_pink_outer_frame = draft.bg_mode != crate::matting::BgMode::Keep
+            && !matches!(reg.slot, ColorSlot::HairBase | ColorSlot::HairShadow)
+            && !reg.is_lineart
+            && !keep_bg_band[r]
             && Some(r) != poster_bg_id
-            && encloses_face
+            && encloses_full_subject
+            && avg_ring_thickness <= 26.0
             && reg.area >= 3_800
-            && touches_outer_bg_strongly
             && bbox_fill <= 0.38
+            && outer_bg_ratio >= 0.85
+            && inner_dark_ratio >= 0.50
+            && dark_border_px[r] > 0
             && (rec.base_idx == 17 || is_pink_rgb);
-        let (tier, grp) = if Some(r) == poster_bg_id {
-            // 仅在保留背景海报模式下，将超大铺满画布的底色（如 Q 版芙宁娜浅蓝底）垫在最底 Z0！
+
+        let (tier, grp) = if keep_bg_band[r] || reg.is_bg_band || reg.slot == ColorSlot::Background {
             (0, SemanticGroup::Background)
         } else if is_white_or_pink_outer_frame {
-            // 包裹整个人物与脸部的自带白色/粉色粗模切贴纸外边（Q版白边 / 猫耳图粉边）：稳放 Z1！
             (1, SemanticGroup::Frame)
         } else {
             match reg.slot {
-                ColorSlot::Skin => (3, SemanticGroup::FaceBase),
-                ColorSlot::SkinShadow => (4, SemanticGroup::FaceShadow),
-                ColorSlot::Eyes => (6, SemanticGroup::Eyes),
+                ColorSlot::Skin => (2, SemanticGroup::FaceBase),
+                ColorSlot::SkinShadow => (2, SemanticGroup::FaceShadow),
+                ColorSlot::Eyes => (3, SemanticGroup::Eyes),
                 ColorSlot::HairBase | ColorSlot::HairShadow => {
                     if let Some([fx0, fy0, fx1, fy1]) = fbox {
                         let overlaps_face = reg.bbox[2] > fx0
@@ -805,54 +924,75 @@ pub fn plan_depth_order(draft: &CelDraft) -> DepthPlan {
                             && reg.bbox[3] > fy0
                             && reg.bbox[1] < fy1;
                         if reg.bbox[1] > fy1 || (rcy > fy1 as f32 + 25.0 && !overlaps_face) {
-                            (2, SemanticGroup::BackHair)
+                            (1, SemanticGroup::BackHair)
                         } else if overlaps_face || rcy <= (fy0 + fy1) as f32 * 0.55 {
-                            (7, SemanticGroup::FrontHair)
+                            (3, SemanticGroup::FrontHair)
                         } else {
-                            (2, SemanticGroup::BackHair)
+                            (1, SemanticGroup::BackHair)
                         }
                     } else {
-                        (2, SemanticGroup::Outfit)
+                        (1, SemanticGroup::Outfit)
                     }
                 }
                 ColorSlot::OutfitMain => {
-                    // 脸部上方的大型帽子/头饰/猫耳内粉归入 Z7/Z8 压住前发，严禁压到 Z2 后发下！
                     if let Some([_, fy0, _, fy1]) = fbox {
                         let fh = fy1.saturating_sub(fy0) as f32;
-                        if rcy < fy0 as f32 && reg.bbox[3] < fy0 + 90 {
-                            (8, SemanticGroup::Accessories)
-                        } else if reg.bbox[1] + 50 < fy0 && rcy < fy0 as f32 + 0.35 * fh {
-                            (7, SemanticGroup::Accessories)
+                        if rcy < fy0 as f32 + 0.35 * fh && reg.bbox[1] + 50 < fy0 {
+                            (3, SemanticGroup::Accessories)
                         } else {
-                            (2, SemanticGroup::Outfit)
+                            (1, SemanticGroup::Outfit)
                         }
                     } else {
-                        (2, SemanticGroup::Outfit)
+                        (1, SemanticGroup::Outfit)
                     }
                 }
-                ColorSlot::OutfitAccent | ColorSlot::Highlight => {
+                ColorSlot::OutfitAccent => {
                     if let Some([_, fy0, _, _]) = fbox {
                         if rcy < fy0 as f32 + 40.0 {
-                            (8, SemanticGroup::Accessories)
+                            (3, SemanticGroup::Accessories)
                         } else {
-                            (5, SemanticGroup::Outfit)
+                            (1, SemanticGroup::Outfit)
                         }
                     } else {
-                        (5, SemanticGroup::Outfit)
+                        (1, SemanticGroup::Outfit)
                     }
                 }
+                ColorSlot::Highlight => {
+                    if let Some([fx0, fy0, fx1, fy1]) = fbox {
+                        if rcx >= fx0 as f32
+                            && rcx <= fx1 as f32
+                            && rcy >= fy0 as f32
+                            && rcy <= fy1 as f32
+                        {
+                            (4, SemanticGroup::Eyes)
+                        } else {
+                            (4, SemanticGroup::Accessories)
+                        }
+                    } else {
+                        (4, SemanticGroup::Accessories)
+                    }
+                }
+                ColorSlot::Frame => (4, SemanticGroup::Frame),
                 ColorSlot::Lineart => {
                     if let Some([fx0, fy0, fx1, fy1]) = fbox {
-                        if rcx >= fx0 as f32 && rcx <= fx1 as f32 && rcy >= fy0 as f32 && rcy <= fy1 as f32 {
-                            (4, SemanticGroup::FaceLineart)
+                        let in_face = rcx >= fx0 as f32
+                            && rcx <= fx1 as f32
+                            && rcy >= fy0 as f32
+                            && rcy <= fy1 as f32;
+                        if in_face {
+                            (3, SemanticGroup::FaceLineart)
+                        } else if reg.area <= 2_400 && rcy < (fy0 + fy1) as f32 * 0.55 {
+                            // 位于前发上方的细眉线等精微线条压顶 L4
+                            (4, SemanticGroup::Accessories)
                         } else {
-                            (8, SemanticGroup::Accessories)
+                            (3, SemanticGroup::Accessories)
                         }
                     } else {
-                        (8, SemanticGroup::Accessories)
+                        (3, SemanticGroup::Accessories)
                     }
                 }
-                _ => (2, SemanticGroup::Other),
+                ColorSlot::Background => (0, SemanticGroup::Background),
+                ColorSlot::Custom(_) => (1, SemanticGroup::Other),
             }
         };
 
@@ -860,7 +1000,7 @@ pub fn plan_depth_order(draft: &CelDraft) -> DepthPlan {
         groups[r] = grp;
     }
 
-    // 3. 包含关系 DAG：若非线稿区域 B 有 >55% 边界紧贴面积更大的非线稿区域 A，则 A -> B（B 必在 A 上方，如背景星星、蝴蝶结白点、模切边内主体！）
+    // 3. 包含关系 DAG：若非线稿区域 B 有 >54% 边界紧贴面积更大的非线稿区域 A，且 A.z_tier <= B.z_tier，则 A -> B
     let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n_reg];
     let mut indeg = vec![0usize; n_reg];
     for b in 0..n_reg {
@@ -878,8 +1018,6 @@ pub fn plan_depth_order(draft: &CelDraft) -> DepthPlan {
             .filter(|&(&a, _)| !draft.regions[a].is_lineart && draft.regions[a].area > draft.regions[b].area)
             .max_by_key(|&(_, s)| s)
         {
-            // 严格守恒语义前后层级：仅当 A 的 Z 阶 <= B 时才加包含边 A -> B，
-            // 绝对禁止把包裹脸部的前发(Z7)强行压到脸底(Z3)/唯一肤罩(Z5)之下！
             if shared * 100 >= p * 54 && z_tiers[a] <= z_tiers[b] {
                 edges[a].push(b);
                 indeg[b] += 1;
@@ -887,9 +1025,12 @@ pub fn plan_depth_order(draft: &CelDraft) -> DepthPlan {
         }
     }
 
-    // 4. Kahn 拓扑排序（同层按 z_tier 升序、面积降序，大底形永远垫在细节下方！）
+    // 4. Kahn 拓扑排序（同层按 z_tier 升序、脸底优先于脸影、面积降序）
     let mut ready: Vec<usize> = (0..n_reg).filter(|&i| indeg[i] == 0).collect();
-    let cmp_key = |i: usize| (z_tiers[i], std::cmp::Reverse(draft.regions[i].area), i);
+    let cmp_key = |i: usize| {
+        let sub_rank = if groups[i] == SemanticGroup::FaceShadow { 1u8 } else { 0u8 };
+        (z_tiers[i], sub_rank, std::cmp::Reverse(draft.regions[i].area), i)
+    };
     ready.sort_by_key(|&i| cmp_key(i));
 
     let mut order: Vec<usize> = Vec::with_capacity(n_reg);
@@ -911,7 +1052,6 @@ pub fn plan_depth_order(draft: &CelDraft) -> DepthPlan {
         ready.sort_by_key(|&i| cmp_key(i));
     }
 
-    // 若存在极罕见环，按语义层级与面积补齐
     if order.len() < n_reg {
         let mut rest: Vec<usize> = (0..n_reg).filter(|&i| !visited[i]).collect();
         rest.sort_by_key(|&i| cmp_key(i));
@@ -930,6 +1070,7 @@ pub fn plan_depth_order(draft: &CelDraft) -> DepthPlan {
             z_tier: z_tiers[rid],
             z_order: rank,
             has_dark_border,
+            angularity: draft.regions[rid].angularity,
         });
     }
 

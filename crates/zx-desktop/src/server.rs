@@ -240,9 +240,10 @@ fn parse_lineart_style(s: &str) -> LineartStyle {
 }
 
 fn parse_preset(s: &str) -> QualityPreset {
-    match s {
-        "lean" => QualityPreset::Lean,
-        "master" => QualityPreset::Master,
+    match s.to_ascii_lowercase().as_str() {
+        "lean" | "fast" => QualityPreset::Lean,
+        "master" | "ultra" => QualityPreset::Master,
+        "artisan" | "standard" => QualityPreset::Artisan,
         _ => QualityPreset::Artisan,
     }
 }
@@ -312,7 +313,7 @@ fn build_draft_options(
         compose,
         lineart_style: lineart,
         solver_mode,
-        skin_pink_alpha: skin_glaze_alpha.clamp(0, 45),
+        skin_pink_alpha: skin_glaze_alpha.clamp(0, 35),
         soft_gradient,
         template_kind: template,
         template_cfg: TemplateConfig::default(),
@@ -457,7 +458,7 @@ struct DraftReq {
     soft_gradient: bool,
 }
 fn default_glaze() -> i32 {
-    28
+    0
 }
 fn default_outline_w() -> f32 {
     3.5
@@ -571,7 +572,7 @@ async fn api_generate(
         cpu_only: req.cpu_only,
         soft_gradient: req.soft_gradient,
         lineart_style: lineart,
-        skin_pink_alpha: req.skin_glaze_alpha.clamp(0, 45),
+        skin_pink_alpha: req.skin_glaze_alpha.clamp(0, 35),
         project_name: req.name.clone(),
         sdf_rounds_override: None,
     };
@@ -1045,7 +1046,7 @@ async fn api_compose(
                     TemplateKind::Transparent,
                     SolverMode::SmoothVector,
                     LineartStyle::Auto,
-                    28,
+                    0,
                     false,
                     false,
                 );
