@@ -18,9 +18,9 @@ use rayon::prelude::*;
 use std::collections::VecDeque;
 use std::f64::consts::PI;
 use zx_core::palette::{
-    shape_verts, Sticker, CANVAS_H, CANVAS_W, MIN_SIZE, PALETTE_IDS, PALETTE_RGB, SAFETY_MARGIN,
-    SHAPE_ELLIPSE, SHAPE_HEART, SHAPE_HEXAGON, SHAPE_PARALLELOGRAM, SHAPE_RECT, SHAPE_STAR,
-    SHAPE_TRAPEZOID, SHAPE_TRIANGLE,
+    shape_verts, ColorSlot, Sticker, CANVAS_H, CANVAS_W, MIN_SIZE, PALETTE_IDS, PALETTE_RGB,
+    SAFETY_MARGIN, SHAPE_ELLIPSE, SHAPE_HEART, SHAPE_HEXAGON, SHAPE_PARALLELOGRAM, SHAPE_RECT,
+    SHAPE_STAR, SHAPE_TRAPEZOID, SHAPE_TRIANGLE,
 };
 use zx_vision::{BgMode, CelDraft, SolverMode};
 
@@ -55,11 +55,13 @@ impl Default for SmoothEngineConfig {
 }
 
 /// `smooth_engine` 求解输出。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SmoothEngineOutput {
     pub stickers: Vec<Sticker>,
     pub protected_indices: Vec<usize>,
     pub highlight_indices: Vec<usize>,
+    pub outline_indices: Vec<usize>,
+    pub face_base_indices: Vec<usize>,
     pub verified_eye_count: usize,
     pub verified_mouth_count: usize,
     pub verified_eye_boxes: Vec<[f64; 4]>,
@@ -102,6 +104,8 @@ struct SmoothStep {
     full_bg: bool,
     protected: bool,
     is_highlight: bool,
+    is_outline_base: bool,
+    is_face_base: bool,
 }
 
 impl SmoothStep {
@@ -217,6 +221,8 @@ fn legalize_1280(
         full_bg: false,
         protected: false,
         is_highlight: false,
+        is_outline_base: false,
+        is_face_base: false,
     }
 }
 
@@ -304,8 +310,22 @@ impl ScanSpans {
         }
     }
 
-    /// 计算 `step` 在工作网格 `(grid_w, grid_h, unit)` 下的精确像素扫描线。
+    /// 计算 `step` 在工作网格 `(grid_w, grid_h, unit)`（原点 `(0, 0)`）下的精确像素扫描线。
+    #[allow(dead_code)]
     fn compute(&mut self, step: &SmoothStep, grid_w: usize, grid_h: usize, unit: f64) {
+        self.compute_at(step, grid_w, grid_h, unit, 0.0, 0.0);
+    }
+
+    /// 计算 `step` 在局部/全局工作网格 `(grid_w, grid_h, unit, ox, oy)` 下的精确像素扫描线。
+    fn compute_at(
+        &mut self,
+        step: &SmoothStep,
+        grid_w: usize,
+        grid_h: usize,
+        unit: f64,
+        ox: f64,
+        oy: f64,
+    ) {
         self.multi.clear();
         if step.full_bg {
             self.is_multi = false;
@@ -319,8 +339,8 @@ impl ScanSpans {
         }
 
         let inv_u = 1.0 / unit;
-        let cx = step.cx * inv_u;
-        let cy = step.cy * inv_u;
+        let cx = (step.cx - ox) * inv_u;
+        let cy = (step.cy - oy) * inv_u;
         let w = step.w * inv_u;
         let h = step.h * inv_u;
         let a = w * 0.5;
@@ -731,9 +751,19 @@ pub(crate) fn hybrid_pixel_params_at(
     }
 
     let diff_sum = (ro - rd).abs() + (go - gd).abs() + (bo - bd).abs();
-    if local_orig_grad > 22.0 || diff_sum >= 24.0 {
+    if local_orig_grad >= 16.0 || diff_sum >= 24.0 {
         let raw_orig_k = nearest_palette_raw_rgb(ro, go, bo);
         let draft_k = nearest_palette_raw_rgb(rd, gd, bd);
+        let is_skin_slot = draft
+            .label_map
+            .get(fi)
+            .and_then(|&rid| if rid >= 0 { draft.regions.get(rid as usize) } else { None })
+            .map_or(false, |r| {
+                matches!(
+                    r.slot,
+                    zx_core::palette::ColorSlot::Skin | zx_core::palette::ColorSlot::SkinShadow
+                )
+            });
 
         // Case A: 2px 抗锯齿过渡杂色精准去边（1 玫红 / 5 灰绿 / 8 草绿 / 9 墨绿 / 10 碧青）
         if local_orig_grad > 22.0
@@ -744,6 +774,16 @@ pub(crate) fn hybrid_pixel_params_at(
             return (0.88, [ro, go, bo], [rd, gd, bd]);
         }
 
+        // Case B: 非皮肤高梯度抗锯齿过渡带上的 18 烟灰 / 5 灰绿碎斑向干净 Cel 主色融合
+        if !is_skin_slot
+            && local_orig_grad >= 16.0
+            && !is_thin_ridge
+            && matches!(raw_orig_k, 18 | 5)
+            && !matches!(draft_k, 18 | 5)
+        {
+            return (0.50, [ro, go, bo], [rd, gd, bd]);
+        }
+
         // Case C: 外科级对比度抬升（仅修复原图塌缩但色稿清晰保留的眼罩折痕 / 紫弧 / 夜空）
         let orig_lum = 0.299 * ro + 0.587 * go + 0.114 * bo;
         let c1_dark_fold = raw_orig_k == 19 && draft_k == 18 && orig_lum >= 44.0;
@@ -752,7 +792,10 @@ pub(crate) fn hybrid_pixel_params_at(
             && matches!(draft_k, 1 | 11)
             && draft_k != raw_orig_k
             && (bo > go + 6.0 || ro > go + 10.0);
-        let c3_navy_sky = raw_orig_k == 19 && draft_k == 11 && bo > ro + 10.0;
+        let c3_navy_sky = local_orig_grad >= 20.0
+            && raw_orig_k == 19
+            && draft_k == 11
+            && bo > ro + 10.0;
         if c1_dark_fold || c2_violet_arc || c3_navy_sky {
             return (0.72, [ro, go, bo], [rd, gd, bd]);
         }
@@ -786,6 +829,32 @@ pub(crate) fn hybrid_pixel_params_at(
                 return (0.42, [ro, go, bo], [rd, gd, bd]);
             }
         }
+    }
+
+    // R3.2 均质肤色柔和融合：对位于 eye_boxes/mouth_box 之外且非线稿的 Skin/SkinShadow 像素，
+    // 提高 Cel 引导融合权重 (alpha_d = 0.30..0.42)，消减纯实色边界碎斑与阶梯噪点
+    if !in_eye && !in_mouth && !is_thin_ridge && draft.lineart_mask.get(fi).copied().unwrap_or(0) <= 128 {
+        if let Some(reg) = draft
+            .label_map
+            .get(fi)
+            .and_then(|&rid| if rid >= 0 { draft.regions.get(rid as usize) } else { None })
+        {
+            if matches!(
+                reg.slot,
+                zx_core::palette::ColorSlot::Skin | zx_core::palette::ColorSlot::SkinShadow
+            ) && reg.area >= 120
+            {
+                let skin_alpha = if local_orig_grad <= 16.0 { 0.38 } else { 0.32 };
+                return (skin_alpha, [ro, go, bo], [rd, gd, bd]);
+            }
+        }
+    }
+
+    // 纯色平坦区若与色稿主色不一致（如深藏蓝背景椭圆/深色礼帽被色稿合并为藏蓝），保持 100% 原图忠实度
+    if local_orig_grad <= 16.0
+        && nearest_palette_raw_rgb(ro, go, bo) != nearest_palette_raw_rgb(rd, gd, bd)
+    {
+        return (0.0, [ro, go, bo], [rd, gd, bd]);
     }
 
     // 默认：92% 原图 1:1 忠实度（彻底保留鲸鱼黑眉/腮红/:3嘴、232e0d14 20.6dB 脸/领、卡比波点、4cb56b46 黄袖口与小花）
@@ -1188,6 +1257,7 @@ struct FacePair512 {
     left: EyeCandidate512,
     right: EyeCandidate512,
     face_box_1280: [f64; 4],
+    from_authority: bool,
 }
 
 #[inline]
@@ -1218,7 +1288,7 @@ fn find_face_pairs_512(
 
     let mut pairs = Vec::new();
 
-    // 1. 首先接入 CelDraft 已定位的眼部位置作为候选之一（仍须经 1280×960 原图硬核实测！）
+    // 1. 首先接入 CelDraft (hrnet_onnx / MS-1 多尺度权威五官) 定位的双眼作为最高优先引导候选
     if let Some(d) = draft {
         if let Some(ref f) = d.face {
             let [fx0, fy0, fx1, fy1] = f.face_box;
@@ -1229,7 +1299,7 @@ fn find_face_pairs_512(
                 let lh = (ly1 - ly0) as f64;
                 let rw = (rx1 - rx0) as f64;
                 let rh = (ry1 - ry0) as f64;
-                if lw > 8.0 && lh > 6.0 && rw > 8.0 && rh > 6.0 && lh / lw >= 0.24 && rh / rw >= 0.24
+                if lw > 6.0 && lh > 4.0 && rw > 6.0 && rh > 4.0 && lh / lw >= 0.16 && rh / rw >= 0.16
                 {
                     pairs.push(FacePair512 {
                         left: EyeCandidate512 {
@@ -1245,6 +1315,7 @@ fn find_face_pairs_512(
                             h: rh / STRUCT_UNIT,
                         },
                         face_box_1280: [fx0 as f64, fy0 as f64, fx1 as f64, fy1 as f64],
+                        from_authority: true,
                     });
                 }
             }
@@ -1368,16 +1439,20 @@ fn find_face_pairs_512(
                 left: a.clone(),
                 right: b.clone(),
                 face_box_1280: [fx0, fy0, fx1, fy1],
+                from_authority: false,
             };
             if let Some(pos) = pairs.iter().position(|p| {
                 (p.left.cx - a.cx).hypot(p.left.cy - a.cy) < 12.0
                     && (p.right.cx - b.cx).hypot(p.right.cy - b.cy) < 12.0
             }) {
-                let old_area = pairs[pos].left.w * pairs[pos].left.h
-                    + pairs[pos].right.w * pairs[pos].right.h;
-                let new_area = a.w * a.h + b.w * b.h;
-                if new_area < old_area * 0.85 {
-                    pairs[pos] = new_pair;
+                // 绝不用纯聚类候选覆盖来自 hrnet_onnx / MS-1 的权威定位框，仅作为补充候补
+                if !pairs[pos].from_authority {
+                    let old_area = pairs[pos].left.w * pairs[pos].left.h
+                        + pairs[pos].right.w * pairs[pos].right.h;
+                    let new_area = a.w * a.h + b.w * b.h;
+                    if new_area < old_area * 0.85 {
+                        pairs[pos] = new_pair;
+                    }
                 }
             } else {
                 pairs.push(new_pair);
@@ -1388,7 +1463,7 @@ fn find_face_pairs_512(
 }
 
 /// 在全分辨率 `1280×960` 原图上验证单只眼睛是否真正睁开且含虹膜/眼白/瞳孔（严格拦截眼罩与 `><` 闭眼）。
-/// 返回 `(quality, steps)`。仅当 `quality >= 2` 才允许写入图元！
+/// 返回 `(quality, steps, carve_pairs)`。仅当 `quality >= 2` 才允许写入图元！
 fn verify_and_build_eye_parts(
     orig: &RgbaImage,
     fg_mask_1280: &[u8],
@@ -1396,19 +1471,29 @@ fn verify_and_build_eye_parts(
     cy_1280: f64,
     w_1280: f64,
     h_1280: f64,
-) -> (u8, Vec<SmoothStep>) {
+    eye_tilt_deg: f64,
+    from_authority: bool,
+) -> (u8, Vec<SmoothStep>, Vec<(SmoothStep, SmoothStep)>) {
     let cw = CANVAS_W as usize;
     let ch = CANVAS_H as usize;
     let raw = orig.as_raw();
 
-    let pad_x = (w_1280 * 1.15).clamp(32.0, 110.0);
-    let pad_y = (h_1280 * 0.85).clamp(24.0, 90.0);
+    let pad_x = if from_authority {
+        (w_1280 * 0.65).clamp(18.0, 52.0)
+    } else {
+        (w_1280 * 0.80).clamp(22.0, 64.0)
+    };
+    let pad_y = if from_authority {
+        (h_1280 * 0.62).clamp(16.0, 48.0)
+    } else {
+        (h_1280 * 0.72).clamp(18.0, 58.0)
+    };
     let x0 = (cx_1280 - pad_x).floor().max(0.0) as usize;
     let x1 = ((cx_1280 + pad_x).ceil() as usize).min(cw);
     let y0 = (cy_1280 - pad_y).floor().max(0.0) as usize;
     let y1 = ((cy_1280 + pad_y).ceil() as usize).min(ch);
-    if x1 <= x0 + 16 || y1 <= y0 + 12 {
-        return (0, Vec::new());
+    if x1 <= x0 + 14 || y1 <= y0 + 10 {
+        return (0, Vec::new(), Vec::new());
     }
 
     let rw = x1 - x0;
@@ -1421,7 +1506,8 @@ fn verify_and_build_eye_parts(
     let mut top_band_iris_cnt = 0usize;
     let mut top_band_tot_cnt = 0usize;
     let mut glint_pts: Vec<(f64, f64)> = Vec::new();
-    let mut blindfold_dark_cnt = 0usize;
+    let mut band_dark_cnt = 0usize;
+    let mut band_tot_cnt = 0usize;
     let mut flank_dark_cnt = 0usize;
     let mut flank_total_cnt = 0usize;
     let mut total_cnt = 0usize;
@@ -1454,39 +1540,48 @@ fn verify_and_build_eye_parts(
             let fx = px as f64 + 0.5;
             let fy = py as f64 + 0.5;
 
-            if lum < 74.0 && chroma < 26.0 {
-                blindfold_dark_cnt += 1;
+            // 眼中心水平带内暗像素统计（完全排除上方白发对眼罩检测的干扰）
+            if (fy - cy_1280).abs() <= (h_1280 * 0.34).max(8.0) {
+                band_tot_cnt += 1;
+                if lum < 82.0 && chroma < 28.0 {
+                    band_dark_cnt += 1;
+                }
             }
             if (fx - cx_1280).abs() > w_1280 * 0.44 && (fy - cy_1280).abs() <= h_1280 * 0.35 {
                 flank_total_cnt += 1;
-                if lum < 78.0 && chroma < 26.0 {
+                if lum < 82.0 && chroma < 28.0 {
                     flank_dark_cnt += 1;
                 }
             }
-            let in_eye_core = ((fx - cx_1280) / (w_1280 * 0.95).max(18.0)).powi(2)
-                + ((fy - cy_1280) / (h_1280 * 0.55).max(12.0)).powi(2)
+            let in_eye_core = ((fx - cx_1280) / (w_1280 * 0.54).max(11.0)).powi(2)
+                + ((fy - cy_1280) / (h_1280 * 0.46).max(9.0)).powi(2)
                 <= 1.0;
 
-            let is_warm_for_sclera = r > g + 3.0 && r > b + 8.0;
+            let is_warm_for_sclera = r > g + 8.0 && r > b + 14.0;
             let is_pale_skin_for_iris = lum >= 198.0 && r > g + 6.0 && r > b + 12.0;
 
-            // 真实眼白判定：高亮度、低彩度、非暖浅桃肤，且必须位于眼眶核心内部
+            // 真实眼白判定：兼容动漫微青灰/淡蓝阴影眼白（同时屏蔽暖浅桃肤）
+            let (sc_lum_min, sc_chroma_max, sc_rb_max) = if from_authority {
+                (182.0, 34.0, 28.0)
+            } else {
+                (204.0, 26.0, 20.0)
+            };
             if in_eye_core
-                && lum >= 212.0
-                && chroma <= 26.0
-                && (r - b).abs() <= 20.0
+                && lum >= sc_lum_min
+                && chroma <= sc_chroma_max
+                && (r - b).abs() <= sc_rb_max
                 && !is_warm_for_sclera
             {
                 sclera_pts.push((fx, fy));
             }
             // 瞳孔/睫毛极暗核（计入内部连续暗核宽度以区分 >< 细斜线）
-            if lum <= 62.0 {
+            if lum <= 68.0 {
                 dark_pts.push((fx, fy));
             }
             let in_inner_dark = !is_warm_skin_rgb(r, g, b)
-                && lum <= 96.0
-                && ((fx - cx_1280) / (w_1280 * 0.42).max(12.0)).powi(2)
-                    + ((fy - cy_1280) / (h_1280 * 0.40).max(10.0)).powi(2)
+                && lum <= if from_authority { 105.0 } else { 96.0 }
+                && ((fx - cx_1280) / (w_1280 * 0.45).max(10.0)).powi(2)
+                    + ((fy - cy_1280) / (h_1280 * 0.44).max(9.0)).powi(2)
                     <= 1.0;
             if in_inner_dark {
                 cur_dark_contig += 1;
@@ -1496,19 +1591,19 @@ fn verify_and_build_eye_parts(
             } else {
                 cur_dark_contig = 0;
             }
-            // 虹膜有色区域（允许真实棕色/琥珀/红色虹膜，仅排除高亮浅肤）
+            // 虹膜有色区域（允许真实棕色/琥珀/红色/深蓝虹膜，仅排除高亮浅肤）
             let mut is_iris_px = false;
             if !is_warm_skin_rgb(r, g, b)
                 && !is_pale_skin_for_iris
                 && lum < 208.0
-                && (chroma >= 18.0 || lum <= 135.0)
+                && (chroma >= 16.0 || lum <= 135.0)
             {
                 if in_top_band {
                     top_band_iris_cnt += 1;
                 }
-                let dx_n = (fx - cx_1280) / (w_1280 * 0.48).max(14.0);
-                let dy_n = (fy - cy_1280) / (h_1280 * 0.46).max(12.0);
-                if dx_n * dx_n + dy_n * dy_n <= 1.05 {
+                let dx_n = (fx - cx_1280) / (w_1280 * 0.50).max(12.0);
+                let dy_n = (fy - cy_1280) / (h_1280 * 0.48).max(10.0);
+                if dx_n * dx_n + dy_n * dy_n <= 1.08 {
                     iris_pts.push((fx, fy, r, g, b));
                     is_iris_px = true;
                 }
@@ -1524,27 +1619,74 @@ fn verify_and_build_eye_parts(
         }
     }
 
-    if total_cnt < 100 {
-        return (0, Vec::new());
+    if total_cnt < 80 {
+        return (0, Vec::new(), Vec::new());
     }
 
-    // 1. 眼罩门控（五条悟 bv1_gojo）：大面积低彩度暗区或左右两翼横向贯穿深色带且缺乏成片眼白 -> 直接 0 票拒收
-    if (blindfold_dark_cnt * 100 >= total_cnt * 42 && sclera_pts.len() < 48)
-        || (flank_total_cnt >= 24 && flank_dark_cnt * 100 >= flank_total_cnt * 52 && sclera_pts.len() < 48)
+    // 1. 眼罩门控（五条悟 gojo_blindfold）：眼中心水平带或两翼横向贯穿暗带，无条件 0 票拒收（取消上方白发误充 sclera 豁免）
+    if (band_tot_cnt >= 24 && band_dark_cnt * 100 >= band_tot_cnt * 42)
+        || (flank_total_cnt >= 24 && flank_dark_cnt * 100 >= flank_total_cnt * 48)
     {
-        return (0, Vec::new());
+        return (0, Vec::new(), Vec::new());
     }
-    // 2. 闭眼 / `><` 线型眼与发丝漏入拦截：必须具有连续二维实心虹膜盘与实心暗瞳核（且顶部非 85%+ 纯发丝灌入）
-    let thick_iris_rows = row_max_contig_iris.iter().filter(|&&c| c >= 10).count();
-    let thick_dark_rows = row_max_contig_dark.iter().filter(|&&c| c >= 7).count();
-    let top_hair_leak = top_band_tot_cnt >= 20 && top_band_iris_cnt * 100 >= top_band_tot_cnt * 86;
-    if sclera_pts.len() < 32
-        || iris_pts.len() < 68
-        || thick_iris_rows < 5
-        || thick_dark_rows < 3
+    // 校验眼下方存在真实暖肤像素（进一步拦截纯暗带/头发剪影假眼）
+    let mut bottom_skin = 0usize;
+    let bsy0 = (cy_1280 + h_1280 * 0.25).floor().clamp(0.0, ch as f64) as usize;
+    let bsy1 = (cy_1280 + h_1280 * 1.15 + 14.0).ceil().clamp(0.0, ch as f64) as usize;
+    let bsx0 = (cx_1280 - w_1280 * 0.55).floor().clamp(0.0, cw as f64) as usize;
+    let bsx1 = (cx_1280 + w_1280 * 0.55).ceil().clamp(0.0, cw as f64) as usize;
+    for py in bsy0..bsy1 {
+        for px in bsx0..bsx1 {
+            let idx = py * cw + px;
+            if fg_mask_1280[idx] < 128 {
+                continue;
+            }
+            let o = idx * 4;
+            if is_warm_skin_rgb(raw[o] as f64, raw[o + 1] as f64, raw[o + 2] as f64) {
+                bottom_skin += 1;
+            }
+        }
+    }
+    if bottom_skin < 10 {
+        return (0, Vec::new(), Vec::new());
+    }
+
+    // 2. 闭眼 / `><` 线型眼与发丝漏入拦截：小脸/权威框自适应收缩连续像素行数门槛，但绝不放行细线闭眼
+    let min_contig_iris = if from_authority {
+        ((w_1280 * 0.18).round() as usize).clamp(4, 10)
+    } else {
+        10
+    };
+    let min_contig_dark = if from_authority {
+        ((w_1280 * 0.14).round() as usize).clamp(3, 7)
+    } else {
+        7
+    };
+    let thick_iris_rows = row_max_contig_iris
+        .iter()
+        .filter(|&&c| c >= min_contig_iris)
+        .count();
+    let thick_dark_rows = row_max_contig_dark
+        .iter()
+        .filter(|&&c| c >= min_contig_dark)
+        .count();
+    let min_iris_rows = if from_authority {
+        ((h_1280 * 0.14).round() as usize).clamp(2, 5)
+    } else {
+        5
+    };
+    let min_dark_rows = if from_authority { 2 } else { 3 };
+    let min_sclera = if from_authority { 14 } else { 32 };
+    let min_iris = if from_authority { 28 } else { 68 };
+    let top_hair_leak =
+        !from_authority && top_band_tot_cnt >= 20 && top_band_iris_cnt * 100 >= top_band_tot_cnt * 86;
+    if sclera_pts.len() < min_sclera
+        || iris_pts.len() < min_iris
+        || thick_iris_rows < min_iris_rows
+        || thick_dark_rows < min_dark_rows
         || top_hair_leak
     {
-        return (0, Vec::new());
+        return (0, Vec::new(), Vec::new());
     }
 
     // 计算眼白 bbox 与纵横开口率
@@ -1557,41 +1699,80 @@ fn verify_and_build_eye_parts(
     }
     let sc_w = (sx1 - sx0 + 1.0).max(1.0);
     let sc_h = (sy1 - sy0 + 1.0).max(1.0);
-    if sc_w < 9.0 || sc_h < 7.0 || (sc_h / sc_w) < 0.24 {
-        return (0, Vec::new());
+    let min_sc_aspect = if from_authority { 0.18 } else { 0.24 };
+    if sc_w < 7.0 || sc_h < 5.0 || (sc_h / sc_w) < min_sc_aspect {
+        return (0, Vec::new(), Vec::new());
     }
 
-    // 计算虹膜重心与尺寸
+    // 计算虹膜重心与尺寸：若有足够多彩色虹膜像素 (chroma >= 24, lum >= 42)，优先仅用彩瞳定位中心，防止粗黑上睫毛拖拽偏心
+    let vivid_iris: Vec<(f64, f64, f64, f64, f64)> = iris_pts
+        .iter()
+        .copied()
+        .filter(|&(_, _, r, g, b)| {
+            let mx = r.max(g).max(b);
+            let mn = r.min(g).min(b);
+            let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            (mx - mn) >= 24.0 && lum >= 42.0
+        })
+        .collect();
+    let geom_iris: &[(f64, f64, f64, f64, f64)] = if vivid_iris.len() >= 24 {
+        &vivid_iris
+    } else {
+        &iris_pts
+    };
+
     let mut ix_sum = 0.0;
     let mut iy_sum = 0.0;
     let mut ir_sum = 0.0;
     let mut ig_sum = 0.0;
     let mut ib_sum = 0.0;
-    let mut iris_lums = Vec::with_capacity(iris_pts.len());
-    for &(x, y, r, g, b) in &iris_pts {
+    let mut inner_iris_lums = Vec::with_capacity(iris_pts.len());
+    for &(x, y, r, g, b) in geom_iris {
         ix_sum += x;
         iy_sum += y;
         ir_sum += r;
         ig_sum += g;
         ib_sum += b;
-        iris_lums.push(0.299 * r + 0.587 * g + 0.114 * b);
     }
-    iris_lums.sort_by(|a, b| a.total_cmp(b));
-    let lum_spread = if iris_lums.len() >= 10 {
-        iris_lums[iris_lums.len() * 9 / 10] - iris_lums[iris_lums.len() / 10]
+    // 仅统计距明亮像素 (lum >= 210) >= 2px 的纯内部虹膜像素计算明暗离散度，彻底排除靠边缘混色导致的伪纹理
+    for &(x, y, r, g, b) in &iris_pts {
+        let px_i = (x.floor() as isize).clamp(0, cw as isize - 1);
+        let py_i = (y.floor() as isize).clamp(0, ch as isize - 1);
+        let mut near_bright = false;
+        'bright_chk: for dy in -2isize..=2 {
+            for dx in -2isize..=2 {
+                let nx = (px_i + dx).clamp(0, cw as isize - 1) as usize;
+                let ny = (py_i + dy).clamp(0, ch as isize - 1) as usize;
+                let no = (ny * cw + nx) * 4;
+                let nlum = 0.299 * raw[no] as f64 + 0.587 * raw[no + 1] as f64 + 0.114 * raw[no + 2] as f64;
+                if nlum >= 210.0 {
+                    near_bright = true;
+                    break 'bright_chk;
+                }
+            }
+        }
+        if !near_bright {
+            inner_iris_lums.push(0.299 * r + 0.587 * g + 0.114 * b);
+        }
+    }
+    inner_iris_lums.sort_by(|a, b| a.total_cmp(b));
+    let lum_spread = if inner_iris_lums.len() >= 10 {
+        inner_iris_lums[inner_iris_lums.len() * 9 / 10] - inner_iris_lums[inner_iris_lums.len() / 10]
     } else {
         0.0
     };
-    let icnt = iris_pts.len() as f64;
+    let icnt = geom_iris.len() as f64;
     let ir_m = ir_sum / icnt;
     let ig_m = ig_sum / icnt;
     let ib_m = ib_sum / icnt;
+    // 虹膜主色严禁选用 1 玫红（除非真红瞳）、18 烟灰 或 5 灰绿
     let mut iris_k = nearest_palette_rgb(ir_m, ig_m, ib_m);
-    if iris_k == 1 && !(ir_m > 135.0 && ib_m > 95.0 && ir_m > ig_m + 35.0) {
-        let mut best_k = 4usize;
+    let allow_1 = ir_m > 135.0 && ib_m > 95.0 && ir_m > ig_m + 35.0;
+    if matches!(iris_k, 18 | 5) || (iris_k == 1 && !allow_1) {
+        let mut best_k = 11usize;
         let mut best_d = f64::INFINITY;
         for (k, rgb) in PALETTE_RGB.iter().enumerate() {
-            if k == 1 {
+            if matches!(k, 18 | 5) || (k == 1 && !allow_1) {
                 continue;
             }
             let d = color_diff(ir_m - rgb[0] as f64, ig_m - rgb[1] as f64, ib_m - rgb[2] as f64)
@@ -1608,121 +1789,262 @@ fn verify_and_build_eye_parts(
     let icx = ix_sum / icnt;
     let icy = iy_sum / icnt;
     let (mut ix0, mut ix1, mut iy0, mut iy1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
-    for &(x, y, _, _, _) in &iris_pts {
+    for &(x, y, _, _, _) in geom_iris {
         ix0 = ix0.min(x);
         ix1 = ix1.max(x);
         iy0 = iy0.min(y);
         iy1 = iy1.max(y);
     }
-    let iris_w = (ix1 - ix0).clamp(11.0, (rw as f64 * 0.82).min(92.0));
-    let iris_h = (iy1 - iy0).clamp(11.0, (rh as f64 * 0.86).min(98.0));
+    let max_iw = (w_1280 * 0.84).clamp(12.0, 48.0);
+    let max_ih = (h_1280 * 0.92).clamp(12.0, 52.0);
+    let iris_w = (ix1 - ix0).clamp(10.0, (rw as f64 * 0.85).min(max_iw));
+    let iris_h = (iy1 - iy0).clamp(10.0, (rh as f64 * 0.88).min(max_ih));
     let iris_fill = iris_pts.len() as f64 / (iris_w * iris_h).max(1.0);
-    if iris_h / iris_w.max(1.0) < 0.35 || iris_fill < 0.38 {
-        return (0, Vec::new());
+    if iris_h / iris_w.max(1.0) < if from_authority { 0.28 } else { 0.35 }
+        || iris_fill < if from_authority { 0.24 } else { 0.38 }
+    {
+        return (0, Vec::new(), Vec::new());
     }
 
-    // 检查虹膜内是否有比虹膜均值明显更暗的核心瞳孔（禁止均匀无纹理暗区误自充瞳孔）
+    // 检查虹膜内是否有比虹膜均值明显更暗的核心瞳孔（兼容动漫深蓝瞳孔，禁止均匀无纹理暗区误自充瞳孔）
     let mut pupil_pts = Vec::new();
     let iris_mean_lum = 0.299 * ir_m + 0.587 * ig_m + 0.114 * ib_m;
     for &(x, y, r, g, b) in &iris_pts {
         let lum = 0.299 * r + 0.587 * g + 0.114 * b;
-        if ((x - icx) / (iris_w * 0.42)).powi(2) + ((y - icy) / (iris_h * 0.42)).powi(2) <= 1.0
-            && (lum + 20.0 < iris_mean_lum || (lum <= 54.0 && lum_spread >= 14.0))
+        if ((x - icx) / (iris_w * 0.45)).powi(2) + ((y - icy) / (iris_h * 0.45)).powi(2) <= 1.0
+            && (lum + 14.0 < iris_mean_lum || (lum <= 84.0 && lum_spread >= 12.0))
         {
             pupil_pts.push((x, y));
         }
     }
 
-    // 检查眼白上的虹膜边缘是否存在高光点（外周被暗部包围）
-    for py in (icy - iris_h * 0.45).max(y0 as f64) as usize
-        ..((icy + iris_h * 0.35).min(y1 as f64) as usize)
-    {
-        for px in (icx - iris_w * 0.45).max(x0 as f64) as usize
-            ..((icx + iris_w * 0.45).min(x1 as f64) as usize)
-        {
+    // 精准高光定位：仅在虹膜核心 (icx ± 0.36 * iris_w, icy ± 0.36 * iris_h) 内采集高亮点，
+    // 按 8 邻域暗环对比度锁定最紧致的主高光簇中心，绝不被眼角外侧泛白或眼白拉偏
+    let mut scored_glints: Vec<(f64, f64, f64)> = Vec::new();
+    let gx_lo = (icx - iris_w * 0.36).max(x0 as f64) as usize;
+    let gx_hi = ((icx + iris_w * 0.36).min(x1 as f64) as usize).max(gx_lo);
+    let gy_lo = (icy - iris_h * 0.36).max(y0 as f64) as usize;
+    let gy_hi = ((icy + iris_h * 0.36).min(y1 as f64) as usize).max(gy_lo);
+    for py in gy_lo..gy_hi {
+        for px in gx_lo..gx_hi {
             let idx = py * cw + px;
             if fg_mask_1280[idx] < 128 {
                 continue;
             }
             let o = idx * 4;
             let lum = 0.299 * raw[o] as f64 + 0.587 * raw[o + 1] as f64 + 0.114 * raw[o + 2] as f64;
-            if lum >= 220.0 {
-                // 检查 8 像素半径环是否主要是较暗像素（> 4/8）
+            if lum >= 218.0 {
                 let mut dark_ring = 0usize;
+                let mut ring_contrast = 0.0f64;
                 for (dx, dy) in [(-5isize, 0), (5, 0), (0, -5), (0, 5), (-4, -4), (4, -4), (-4, 4), (4, 4)] {
                     let nx = (px as isize + dx).clamp(0, cw as isize - 1) as usize;
                     let ny = (py as isize + dy).clamp(0, ch as isize - 1) as usize;
                     let no = (ny * cw + nx) * 4;
                     let nlum = 0.299 * raw[no] as f64 + 0.587 * raw[no + 1] as f64 + 0.114 * raw[no + 2] as f64;
-                    if nlum + 45.0 < lum {
+                    if nlum + 30.0 < lum {
                         dark_ring += 1;
+                        ring_contrast += lum - nlum;
                     }
                 }
-                if dark_ring >= 5 {
-                    glint_pts.push((px as f64 + 0.5, py as f64 + 0.5));
+                if dark_ring >= 3 {
+                    scored_glints.push((px as f64 + 0.5, py as f64 + 0.5, ring_contrast));
                 }
+            }
+        }
+    }
+    if let Some(&(ax, ay, _)) = scored_glints.iter().max_by(|a, b| a.2.total_cmp(&b.2)) {
+        for &(gx, gy, _) in &scored_glints {
+            if (gx - ax).hypot(gy - ay) <= 6.5 {
+                glint_pts.push((gx, gy));
             }
         }
     }
 
     // 3. 无真实高光且缺乏内部虹膜/瞳孔明暗纹理对比度（如 smooth_img 均匀暗块）直接拒收！
-    if glint_pts.is_empty() && lum_spread < 16.0 {
-        return (0, Vec::new());
+    let min_spread = if from_authority { 11.0 } else { 16.0 };
+    let min_pupil_pts = if from_authority { 7 } else { 14 };
+    if glint_pts.is_empty() && lum_spread < min_spread {
+        return (0, Vec::new(), Vec::new());
     }
-    if pupil_pts.len() < 14 && glint_pts.is_empty() && lum_spread < 22.0 {
-        return (0, Vec::new());
+    if pupil_pts.len() < min_pupil_pts && glint_pts.is_empty() && lum_spread < (min_spread + 6.0) {
+        return (0, Vec::new(), Vec::new());
     }
 
     // Quality 打分：必须同时存在眼白、清晰虹膜，以及瞳孔或高光才放行 (quality >= 2)
     let mut quality = 0u8;
-    if sclera_pts.len() >= 48 {
+    if sclera_pts.len() >= if from_authority { 16 } else { 48 } {
         quality += 1;
     }
-    if iris_pts.len() >= 70 && iris_w >= 12.0 && iris_h >= 12.0 && (lum_spread >= 18.0 || !glint_pts.is_empty() || pupil_pts.len() >= 14) {
+    if iris_pts.len() >= if from_authority { 32 } else { 70 }
+        && iris_w >= 10.0
+        && iris_h >= 10.0
+        && (lum_spread >= min_spread || !glint_pts.is_empty() || pupil_pts.len() >= min_pupil_pts)
+    {
         quality += 1;
     }
-    if pupil_pts.len() >= 14 {
+    if pupil_pts.len() >= min_pupil_pts {
         quality += 1;
     }
     if !glint_pts.is_empty() {
         quality += 1;
     }
     if quality < 2 || (pupil_pts.is_empty() && glint_pts.is_empty()) {
-        return (0, Vec::new());
+        return (0, Vec::new(), Vec::new());
     }
 
     let mut out = Vec::new();
-    // 注意：所有眼部候选仅作为无特权局部几何种子，必须经过 fit_smooth 全局净增益竞标！
-    if sclera_pts.len() > glint_pts.len() + 24 {
-        let lash = legalize_1280(
-            SHAPE_ELLIPSE,
-            19,
-            (sx0 + sx1) * 0.5,
-            sy0 + 2.5,
-            (sc_w * 1.12).max(12.0),
-            (sc_h * 0.34).clamp(10.0, 22.0),
-            0,
-        );
-        out.push(lash);
+    let mut eye_pairs: Vec<(SmoothStep, SmoothStep)> = Vec::new();
+    let tilt_i = eye_tilt_deg.round() as i32;
+    let tilt_rad = (tilt_i as f64).to_radians();
+    let nx_eye = -tilt_rad.sin();
+    let ny_eye = tilt_rad.cos();
 
-        let sc = legalize_1280(
+    // 分层虹膜 + 眼白 + 弯弧睫毛 Paired Carve（先铺眼白，再用 Paired Carve 在虹膜下方裁切 2..3px 弯弧上睫毛，绝不压大黑眉！）
+    if sclera_pts.len() > glint_pts.len() + 20 {
+        let sc_cx = (sx0 + sx1) * 0.5;
+        let sc_cy = (sy0 + sy1) * 0.5;
+        let fit_sc_w = sc_w.clamp(12.0, (w_1280 * 1.10).clamp(16.0, 58.0));
+        let fit_sc_h = sc_h.clamp(10.0, (h_1280 * 0.96).clamp(12.0, 48.0));
+        let mut sc = legalize_1280(
             SHAPE_ELLIPSE,
             17,
-            (sx0 + sx1) * 0.5,
-            (sy0 + sy1) * 0.5,
-            sc_w.clamp(12.0, 96.0),
-            sc_h.clamp(10.0, 74.0),
-            0,
+            sc_cx,
+            sc_cy,
+            fit_sc_w,
+            fit_sc_h,
+            tilt_i,
         );
+        sc.protected = true;
         out.push(sc);
+
+        // 连续切向 Paired Carve 弯弧睫毛（置于眼白之上、虹膜之下，搜索最佳切向位置与偏移切出 2..3px 细睫毛弧）
+        let lash_cx = sc_cx;
+        let lash_w = (fit_sc_w * 1.04).clamp(14.0, 60.0);
+        let mut best_lash_g = 5.0f64;
+        let mut best_lash_pair: Option<(SmoothStep, SmoothStep)> = None;
+        for &yf in &[0.42f64, 0.34, 0.26] {
+            let lash_cy = sc_cy - fit_sc_h * yf;
+            let cand_arc = legalize_1280(SHAPE_ELLIPSE, 19, lash_cx, lash_cy, lash_w, 11.0, tilt_i);
+            for &off in &[6.6f64, 7.4, 8.2] {
+                let cand_cut = legalize_1280(
+                    SHAPE_ELLIPSE,
+                    17,
+                    lash_cx + nx_eye * off,
+                    lash_cy + ny_eye * off,
+                    (lash_w * 0.96).max(MIN_SIZE),
+                    11.0,
+                    tilt_i,
+                );
+                let g = eval_pair_window_gain_1280(orig, 17, &cand_arc, &cand_cut);
+                if g > best_lash_g {
+                    best_lash_g = g;
+                    best_lash_pair = Some((cand_arc, cand_cut));
+                }
+            }
+        }
+        if let Some((mut lash_arc, mut lash_cut)) = best_lash_pair {
+            lash_arc.protected = true;
+            lash_cut.protected = true;
+            out.push(lash_arc);
+            out.push(lash_cut);
+        }
     }
 
     if iris_k != 17 {
-        let ir = legalize_1280(SHAPE_ELLIPSE, iris_k, icx, icy, iris_w, iris_h, 0);
-        out.push(ir);
+        // 检测上下虹膜明暗分层（如深藏蓝上虹膜 + 亮天青下虹膜半弧）
+        let mut up_r = 0.0f64;
+        let mut up_g = 0.0f64;
+        let mut up_b = 0.0f64;
+        let mut up_cnt = 0usize;
+        let mut lo_r = 0.0f64;
+        let mut lo_g = 0.0f64;
+        let mut lo_b = 0.0f64;
+        let mut lo_cnt = 0usize;
+        for &(_x, y, r, g, b) in geom_iris {
+            let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            if lum >= 208.0 {
+                continue;
+            }
+            if y <= icy - iris_h * 0.04 {
+                up_r += r;
+                up_g += g;
+                up_b += b;
+                up_cnt += 1;
+            } else if y >= icy + iris_h * 0.06 {
+                lo_r += r;
+                lo_g += g;
+                lo_b += b;
+                lo_cnt += 1;
+            }
+        }
+        let pick_iris_k = |mr_v: f64, mg_v: f64, mb_v: f64| -> usize {
+            let mut k_sel = nearest_palette_rgb(mr_v, mg_v, mb_v);
+            if matches!(k_sel, 18 | 5) || (k_sel == 1 && !allow_1) {
+                let mut best_k = 11usize;
+                let mut best_d = f64::INFINITY;
+                for (k, rgb) in PALETTE_RGB.iter().enumerate() {
+                    if matches!(k, 18 | 5) || (k == 1 && !allow_1) {
+                        continue;
+                    }
+                    let d = color_diff(
+                        mr_v - rgb[0] as f64,
+                        mg_v - rgb[1] as f64,
+                        mb_v - rgb[2] as f64,
+                    )
+                    .sqrt()
+                        + palette_penalty_bias(mr_v, mg_v, mb_v, k);
+                    if d < best_d {
+                        best_d = d;
+                        best_k = k;
+                    }
+                }
+                k_sel = best_k;
+            }
+            k_sel
+        };
+        let mut emitted_dual = false;
+        if up_cnt >= 8 && lo_cnt >= 8 {
+            let ur = up_r / up_cnt as f64;
+            let ug = up_g / up_cnt as f64;
+            let ub = up_b / up_cnt as f64;
+            let lr = lo_r / lo_cnt as f64;
+            let lg = lo_g / lo_cnt as f64;
+            let lb = lo_b / lo_cnt as f64;
+            let lum_u = 0.299 * ur + 0.587 * ug + 0.114 * ub;
+            let lum_l = 0.299 * lr + 0.587 * lg + 0.114 * lb;
+            if lum_l >= lum_u + 10.0 {
+                let up_k = pick_iris_k(ur, ug, ub);
+                let lo_k = pick_iris_k(lr, lg, lb);
+                if up_k != 17 {
+                    let mut ir = legalize_1280(SHAPE_ELLIPSE, up_k, icx, icy, iris_w, iris_h, tilt_i);
+                    ir.protected = true;
+                    out.push(ir);
+                    if lo_k != up_k && lo_k != 17 && iris_w >= 13.0 && iris_h >= 13.0 {
+                        let mut ir_sub = legalize_1280(
+                            SHAPE_ELLIPSE,
+                            lo_k,
+                            icx,
+                            icy + iris_h * 0.14,
+                            (iris_w * 0.78).clamp(MIN_SIZE, iris_w),
+                            (iris_h * 0.58).clamp(MIN_SIZE, iris_h),
+                            tilt_i,
+                        );
+                        ir_sub.protected = true;
+                        out.push(ir_sub);
+                    }
+                    emitted_dual = true;
+                }
+            }
+        }
+        if !emitted_dual {
+            let mut ir = legalize_1280(SHAPE_ELLIPSE, iris_k, icx, icy, iris_w, iris_h, tilt_i);
+            ir.protected = true;
+            out.push(ir);
+        }
     }
 
-    if pupil_pts.len() >= 16 && iris_w >= 14.0 && iris_h >= 14.0 {
+    let min_pupil_emit = if from_authority { 8 } else { 14 };
+    if pupil_pts.len() >= min_pupil_emit && iris_w >= 13.0 && iris_h >= 13.0 {
         let mut px_s = 0.0;
         let mut py_s = 0.0;
         for &(x, y) in &pupil_pts {
@@ -1733,7 +2055,8 @@ fn verify_and_build_eye_parts(
         let pcy = py_s / pupil_pts.len() as f64;
         let pw = (iris_w * 0.44).clamp(MIN_SIZE, (iris_w * 0.72).max(MIN_SIZE));
         let ph = (iris_h * 0.44).clamp(MIN_SIZE, (iris_h * 0.72).max(MIN_SIZE));
-        let pup = legalize_1280(SHAPE_ELLIPSE, 19, pcx, pcy, pw, ph, 0);
+        let mut pup = legalize_1280(SHAPE_ELLIPSE, 19, pcx, pcy, pw, ph, tilt_i);
+        pup.protected = true;
         out.push(pup);
     }
 
@@ -1758,6 +2081,7 @@ fn verify_and_build_eye_parts(
                 0,
             );
             g_step.is_highlight = true;
+            g_step.protected = true;
             out.push(g_step);
         } else if iris_w >= 18.0 && iris_h >= 18.0 {
             // 双层遮挡裁切出 ~3.5px 亮高光：测试 8 个正交与对角遮挡偏移，对照真实原图+虹膜底色求最大正增益
@@ -1792,17 +2116,20 @@ fn verify_and_build_eye_parts(
                         best_occ = Some(cand_occ);
                     }
                 }
-                if let Some(g_occ) = best_occ {
+                if let Some(mut g_occ) = best_occ {
                     let mut g_base = g_base_raw;
                     g_base.is_highlight = true;
+                    g_base.protected = true;
+                    g_occ.protected = true;
                     out.push(g_base);
                     out.push(g_occ);
+                    eye_pairs.push((g_base, g_occ));
                 }
             }
         }
     }
 
-    (quality, out)
+    (quality, out, eye_pairs)
 }
 
 fn eval_pair_window_gain_1280(
@@ -1814,20 +2141,36 @@ fn eval_pair_window_gain_1280(
     let cw = CANVAS_W as usize;
     let ch = CANVAS_H as usize;
     let raw = orig.as_raw();
-    let x0 = (a.cx.min(b.cx) - 12.0).floor().max(0.0) as usize;
-    let x1 = ((a.cx.max(b.cx) + 12.0).ceil() as usize).min(cw);
-    let y0 = (a.cy.min(b.cy) - 12.0).floor().max(0.0) as usize;
-    let y1 = ((a.cy.max(b.cy) + 12.0).ceil() as usize).min(ch);
+    let pad = (0.5 * a.w.max(b.w).max(a.h).max(b.h) + 4.0).max(12.0);
+    let x0 = (a.cx.min(b.cx) - pad).floor().max(0.0) as usize;
+    let x1 = ((a.cx.max(b.cx) + pad).ceil() as usize).min(cw);
+    let y0 = (a.cy.min(b.cy) - pad).floor().max(0.0) as usize;
+    let y1 = ((a.cy.max(b.cy) + pad).ceil() as usize).min(ch);
     let mut gain = 0.0f64;
     let cu = PALETTE_RGB[under_k];
     let ca = PALETTE_RGB[a.k];
     let cb = PALETTE_RGB[b.k];
+    let arad = (a.rot as f64).to_radians();
+    let acs = arad.cos();
+    let asn = arad.sin();
+    let brad = (b.rot as f64).to_radians();
+    let bcs = brad.cos();
+    let bsn = brad.sin();
     for py in y0..y1 {
         let fy = py as f64 + 0.5;
         for px in x0..x1 {
             let fx = px as f64 + 0.5;
-            let in_b = ((fx - b.cx) / (b.w * 0.5)).powi(2) + ((fy - b.cy) / (b.h * 0.5)).powi(2) <= 1.0;
-            let in_a = ((fx - a.cx) / (a.w * 0.5)).powi(2) + ((fy - a.cy) / (a.h * 0.5)).powi(2) <= 1.0;
+            let bdx = fx - b.cx;
+            let bdy = fy - b.cy;
+            let blx = bdx * bcs + bdy * bsn;
+            let bly = -bdx * bsn + bdy * bcs;
+            let in_b = (blx / (b.w * 0.5)).powi(2) + (bly / (b.h * 0.5)).powi(2) <= 1.0;
+
+            let adx = fx - a.cx;
+            let ady = fy - a.cy;
+            let alx = adx * acs + ady * asn;
+            let aly = -adx * asn + ady * acs;
+            let in_a = (alx / (a.w * 0.5)).powi(2) + (aly / (a.h * 0.5)).powi(2) <= 1.0;
             if !in_a && !in_b {
                 continue;
             }
@@ -1835,7 +2178,7 @@ fn eval_pair_window_gain_1280(
             let r = raw[o] as f64;
             let g = raw[o + 1] as f64;
             let bl = raw[o + 2] as f64;
-            // 对照真实下层底色 (under_k 虹膜底色) 评估组合覆盖前后净收益
+            // 对照真实下层底色 (under_k 虹膜/肤色底) 评估组合覆盖前后净收益
             let base_err = color_diff(r - cu[0] as f64, g - cu[1] as f64, bl - cu[2] as f64).sqrt();
             let top = if in_b { cb } else { ca };
             let new_err = color_diff(r - top[0] as f64, g - top[1] as f64, bl - top[2] as f64).sqrt();
@@ -1847,6 +2190,7 @@ fn eval_pair_window_gain_1280(
 
 struct PortraitFeaturesResult {
     seeds: Vec<SmoothStep>,
+    face_mark_pairs: Vec<(SmoothStep, SmoothStep)>,
     verified_eye_count: usize,
     verified_mouth_count: usize,
     face_box_1280: Option<[f64; 4]>,
@@ -1863,6 +2207,7 @@ fn portrait_features_1280(
     if budget < 12 {
         return PortraitFeaturesResult {
             seeds: Vec::new(),
+            face_mark_pairs: Vec::new(),
             verified_eye_count: 0,
             verified_mouth_count: 0,
             face_box_1280: None,
@@ -1872,24 +2217,31 @@ fn portrait_features_1280(
     let pairs = find_face_pairs_512(orig, st, draft);
     let mut best_face_box: Option<[f64; 4]> = None;
     let mut verified_steps: Vec<SmoothStep> = Vec::new();
+    let mut face_mark_pairs: Vec<(SmoothStep, SmoothStep)> = Vec::new();
     let mut verified_eye_count = 0usize;
     let mut verified_mouth_count = 0usize;
     let mut verified_eye_boxes: Vec<[f64; 4]> = Vec::new();
+    let mut detected_dark_band = false;
+    let eye_tilt_deg = draft
+        .and_then(|d| d.face.as_ref())
+        .map(|f| f.eye_tilt_deg as f64)
+        .unwrap_or(0.0);
 
     // 选择质量最高的一对对称眼睛
     let mut best_pair_score = 0u8;
     let mut best_pair_parts: Vec<SmoothStep> = Vec::new();
+    let mut best_pair_carves: Vec<(SmoothStep, SmoothStep)> = Vec::new();
     let mut best_pair_eyes = 0usize;
     for pair in &pairs {
-        // 双眼鼻梁横桥连续暗带检测（拦截五条悟眼罩跨越鼻梁与眼部的暗布条）
+        // 双眼鼻梁横桥连续暗带检测（拦截五条悟眼罩跨越鼻梁与眼部的暗布条，加宽至 mid_y ± 14）
         let cw_u = CANVAS_W as usize;
         let ch_u = CANVAS_H as usize;
         let raw_o = orig.as_raw();
         let bx0 = ((pair.left.cx + pair.left.w * 0.4) * STRUCT_UNIT).clamp(0.0, cw_u as f64) as usize;
         let bx1 = ((pair.right.cx - pair.right.w * 0.4) * STRUCT_UNIT).clamp(0.0, cw_u as f64) as usize;
         let mid_y = 0.5 * (pair.left.cy + pair.right.cy) * STRUCT_UNIT;
-        let by0 = (mid_y - 8.0).clamp(0.0, ch_u as f64) as usize;
-        let by1 = (mid_y + 8.0).clamp(0.0, ch_u as f64) as usize;
+        let by0 = (mid_y - 14.0).clamp(0.0, ch_u as f64) as usize;
+        let by1 = (mid_y + 14.0).clamp(0.0, ch_u as f64) as usize;
         if bx1 > bx0 + 8 && by1 > by0 + 4 {
             let mut br_tot = 0usize;
             let mut br_dark = 0usize;
@@ -1906,33 +2258,38 @@ fn portrait_features_1280(
                     let b = raw_o[o + 2] as f64;
                     let lum = 0.299 * r + 0.587 * g + 0.114 * b;
                     let chr = r.max(g).max(b) - r.min(g).min(b);
-                    if lum < 105.0 && chr < 34.0 {
+                    if lum < 118.0 && chr < 36.0 {
                         br_dark += 1;
                     }
                 }
             }
-            if br_tot >= 40 && br_dark * 100 >= br_tot * 42 {
+            if br_tot >= 40 && br_dark * 100 >= br_tot * 38 {
+                detected_dark_band = true;
                 continue;
             }
         }
 
-        let (ql, parts_l) = verify_and_build_eye_parts(
+        let (ql, parts_l, carves_l) = verify_and_build_eye_parts(
             orig,
             fg_mask_1280,
             pair.left.cx * STRUCT_UNIT,
             pair.left.cy * STRUCT_UNIT,
             pair.left.w * STRUCT_UNIT,
             pair.left.h * STRUCT_UNIT,
+            eye_tilt_deg,
+            pair.from_authority,
         );
-        let (qr, parts_r) = verify_and_build_eye_parts(
+        let (qr, parts_r, carves_r) = verify_and_build_eye_parts(
             orig,
             fg_mask_1280,
             pair.right.cx * STRUCT_UNIT,
             pair.right.cy * STRUCT_UNIT,
             pair.right.w * STRUCT_UNIT,
             pair.right.h * STRUCT_UNIT,
+            eye_tilt_deg,
+            pair.from_authority,
         );
-        let total_q = ql + qr;
+        let total_q = ql + qr + if pair.from_authority { 4 } else { 0 };
         if ql >= 2 && qr >= 2 && total_q > best_pair_score {
             best_pair_score = total_q;
             let mut merged = Vec::new();
@@ -1946,7 +2303,18 @@ fn portrait_features_1280(
                     merged.push(s);
                 }
             }
+            let mut merged_carves = Vec::new();
+            let max_clen = carves_l.len().max(carves_r.len());
+            for i in 0..max_clen {
+                if let Some(&p) = carves_l.get(i) {
+                    merged_carves.push(p);
+                }
+                if let Some(&p) = carves_r.get(i) {
+                    merged_carves.push(p);
+                }
+            }
             best_pair_parts = merged;
+            best_pair_carves = merged_carves;
             best_pair_eyes = 2;
             best_face_box = Some(pair.face_box_1280);
             let pad_l = (pair.left.w * STRUCT_UNIT * 0.85).max(20.0);
@@ -1970,10 +2338,11 @@ fn portrait_features_1280(
         }
     }
 
-    if best_pair_eyes > 0 {
+    if best_pair_eyes > 0 && !detected_dark_band {
         let max_eye_budget = (budget / 6).clamp(4, 24);
         best_pair_parts.truncate(max_eye_budget);
         verified_steps.extend(best_pair_parts);
+        face_mark_pairs.extend(best_pair_carves);
         verified_eye_count = best_pair_eyes;
     } else if let Some(d) = draft {
         if let Some(ref f) = d.face {
@@ -1986,21 +2355,38 @@ fn portrait_features_1280(
         }
     }
 
-    // 实测提取腮红与嘴部微件（严格在 1280×960 皮肤包围框内确认，绝不产生竖条劈眼！）
+    // 实测提取嘴部微件（优先使用 draft.face.mouth_box 权威引导，否则在 1280×960 脸部下庭实测；采用 Paired Carve 月牙反切微笑唇弧）
+    let auth_mouth_box = draft.and_then(|d| d.face.as_ref()).and_then(|f| f.mouth_box);
     if let Some([fx0, fy0, fx1, fy1]) = best_face_box {
         let cw = CANVAS_W as usize;
         let raw = orig.as_raw();
         let fw = (fx1 - fx0).max(40.0);
         let fh = (fy1 - fy0).max(40.0);
 
-        // 嘴部实测统计（仅记录 verified_mouth_count，不再向候选池硬塞粗糙轴对齐腮红/椭圆嘴块以免盖脏微件）
-        let bx_mid = (fx0 + fx1) * 0.5;
-        let mx0 = (bx_mid - fw * 0.22).max(0.0) as usize;
-        let mx1 = (bx_mid + fw * 0.22).min(CANVAS_W as f64) as usize;
-        let my0 = (fy0 + fh * 0.58).max(0.0) as usize;
-        let my1 = (fy0 + fh * 0.88).min(CANVAS_H as f64) as usize;
-        let mut mouth_pts = Vec::new();
+        let (bx_mid, mx0, mx1, my0, my1, has_auth_mouth) = if let Some([ax0, ay0, ax1, ay1]) = auth_mouth_box {
+            let mxc = (ax0 + ax1) as f64 * 0.5;
+            (
+                mxc,
+                (ax0.saturating_sub(16) as usize).min(cw),
+                ((ax1 + 16) as usize).min(cw),
+                (ay0.saturating_sub(14) as usize).min(CANVAS_H as usize),
+                ((ay1 + 14) as usize).min(CANVAS_H as usize),
+                true,
+            )
+        } else {
+            let mxc = (fx0 + fx1) * 0.5;
+            (
+                mxc,
+                (mxc - fw * 0.22).max(0.0) as usize,
+                (mxc + fw * 0.22).min(CANVAS_W as f64) as usize,
+                (fy0 + fh * 0.54).max(0.0) as usize,
+                (fy0 + fh * 0.90).min(CANVAS_H as f64) as usize,
+                false,
+            )
+        };
         let mut skin_k_votes = [0usize; NUM_PALETTE];
+        let mut skin_lum_sum = 0.0f64;
+        let mut skin_lum_cnt = 0usize;
         for py in my0..my1 {
             for px in mx0..mx1 {
                 let idx = py * cw + px;
@@ -2011,38 +2397,318 @@ fn portrait_features_1280(
                 let r = raw[o] as f64;
                 let g = raw[o + 1] as f64;
                 let b = raw[o + 2] as f64;
-                let lum = 0.299 * r + 0.587 * g + 0.114 * b;
                 if is_warm_skin_rgb(r, g, b) {
                     skin_k_votes[nearest_palette_rgb(r, g, b)] += 1;
-                } else if (lum < 110.0 || (r >= 155.0 && r - g >= 35.0 && r - b >= 35.0))
-                    && (px as f64 - bx_mid).abs() <= fw * 0.18
-                {
-                    mouth_pts.push((px as f64 + 0.5, py as f64 + 0.5, r, g, b));
+                    skin_lum_sum += 0.299 * r + 0.587 * g + 0.114 * b;
+                    skin_lum_cnt += 1;
                 }
             }
         }
+        let local_skin_lum = if skin_lum_cnt > 0 {
+            skin_lum_sum / skin_lum_cnt as f64
+        } else {
+            222.0
+        };
+
+        // 8-连通孤岛聚类提取微笑唇弧：自动剔除触及下颌/衣领边缘的粗黑描边连通域！
+        let mw_box = mx1.saturating_sub(mx0);
+        let mh_box = my1.saturating_sub(my0);
+        let mut mouth_pts: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
+        if mw_box >= 8 && mh_box >= 6 {
+            let mut m_mask = vec![false; mw_box * mh_box];
+            for py in my0..my1 {
+                for px in mx0..mx1 {
+                    let idx = py * cw + px;
+                    if fg_mask_1280[idx] < 128 {
+                        continue;
+                    }
+                    let o = idx * 4;
+                    let r = raw[o] as f64;
+                    let g = raw[o + 1] as f64;
+                    let b = raw[o + 2] as f64;
+                    let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+                    let is_lip_pink = (r >= 140.0 && r - g >= 34.0 && r - b >= 36.0)
+                        || (r >= 140.0 && r - g >= 18.0 && lum + 12.0 < local_skin_lum);
+                    let is_dark_line = lum < 118.0 || lum + 22.0 < local_skin_lum;
+                    if is_dark_line || is_lip_pink {
+                        m_mask[(py - my0) * mw_box + (px - mx0)] = true;
+                    }
+                }
+            }
+            let mut vis_m = vec![false; mw_box * mh_box];
+            let mut q_m = Vec::with_capacity(128);
+            let target_my = (my0 + my1) as f64 * 0.5;
+            let mut best_comp: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
+            let mut best_comp_score = f64::NEG_INFINITY;
+            for sy in 0..mh_box {
+                for sx in 0..mw_box {
+                    let si = sy * mw_box + sx;
+                    if !m_mask[si] || vis_m[si] {
+                        continue;
+                    }
+                    vis_m[si] = true;
+                    q_m.clear();
+                    q_m.push((sx, sy));
+                    let mut qh = 0usize;
+                    let mut touch_bottom = false;
+                    let mut touch_edge = false;
+                    let (mut cx0, mut cx1, mut cy0, mut cy1) = (sx, sx, sy, sy);
+                    let mut pts_loc = Vec::new();
+                    while qh < q_m.len() {
+                        let (ux, uy) = q_m[qh];
+                        qh += 1;
+                        if uy + 1 >= mh_box {
+                            touch_bottom = true;
+                        }
+                        if ux == 0 || uy == 0 || ux + 1 >= mw_box || uy + 1 >= mh_box {
+                            touch_edge = true;
+                        }
+                        cx0 = cx0.min(ux);
+                        cx1 = cx1.max(ux);
+                        cy0 = cy0.min(uy);
+                        cy1 = cy1.max(uy);
+                        let gx = mx0 + ux;
+                        let gy = my0 + uy;
+                        let o = (gy * cw + gx) * 4;
+                        pts_loc.push((
+                            gx as f64 + 0.5,
+                            gy as f64 + 0.5,
+                            raw[o] as f64,
+                            raw[o + 1] as f64,
+                            raw[o + 2] as f64,
+                        ));
+                        for dy in -1isize..=1 {
+                            for dx in -1isize..=1 {
+                                if dx == 0 && dy == 0 {
+                                    continue;
+                                }
+                                let nx = ux as isize + dx;
+                                let ny = uy as isize + dy;
+                                if nx >= 0 && nx < mw_box as isize && ny >= 0 && ny < mh_box as isize {
+                                    let ni = (ny as usize) * mw_box + (nx as usize);
+                                    if m_mask[ni] && !vis_m[ni] {
+                                        vis_m[ni] = true;
+                                        q_m.push((nx as usize, ny as usize));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let cw_loc = (cx1 - cx0 + 1) as f64;
+                    let ch_loc = (cy1 - cy0 + 1) as f64;
+                    let pink_loc = pts_loc
+                        .iter()
+                        .filter(|&&(_, _, r, g, b)| r >= 145.0 && r - g >= 24.0 && r - b >= 20.0)
+                        .count();
+                    let max_pts_loc = if pink_loc >= 14 || has_auth_mouth { 720 } else { 360 };
+                    let max_ch_loc = if pink_loc >= 14 || has_auth_mouth { fh * 0.30 } else { fh * 0.22 };
+                    // 仅保留孤悬于肤色内、未触及下颌描边边界的小唇弧/张口微笑岛
+                    let bad_edge = touch_bottom
+                        || (touch_edge && ((pts_loc.len() > 140 && pink_loc < 14) || ch_loc > 28.0));
+                    if bad_edge
+                        || pts_loc.len() < 6
+                        || pts_loc.len() > max_pts_loc
+                        || cw_loc < 6.0
+                        || ch_loc > max_ch_loc
+                    {
+                        continue;
+                    }
+                    let mx_c = mx0 as f64 + (cx0 + cx1) as f64 * 0.5;
+                    let my_c = my0 as f64 + (cy0 + cy1) as f64 * 0.5;
+                    if !has_auth_mouth && (mx_c - bx_mid).abs() > fw * 0.18 {
+                        continue;
+                    }
+                    let aspect_bonus = if cw_loc >= ch_loc * 1.4 { 1.4 } else { 0.8 };
+                    let dist_pen = (mx_c - bx_mid).hypot(my_c - target_my) * 0.5;
+                    let sc = (cw_loc * aspect_bonus) - dist_pen;
+                    if sc > best_comp_score {
+                        best_comp_score = sc;
+                        best_comp = pts_loc;
+                    }
+                }
+            }
+            mouth_pts = best_comp;
+        }
         let skin_cnt: usize = skin_k_votes.iter().sum();
-        if mouth_pts.len() >= 18 && skin_cnt >= 90 {
+        let min_mouth_pts = if has_auth_mouth { 6 } else { 10 };
+        let min_skin_cnt = if has_auth_mouth { 35 } else { 60 };
+        let min_mw = 6.0;
+        if mouth_pts.len() >= min_mouth_pts && skin_cnt >= min_skin_cnt {
             let mut sx0 = f64::INFINITY;
             let mut sx1 = f64::NEG_INFINITY;
             let mut sy0 = f64::INFINITY;
             let mut sy1 = f64::NEG_INFINITY;
-            for &(x, y, _, _, _) in &mouth_pts {
+            let mut mr_s = 0.0;
+            let mut mg_s = 0.0;
+            let mut mb_s = 0.0;
+            let mut mcx = 0.0;
+            let mut mcy = 0.0;
+            for &(x, y, r, g, b) in &mouth_pts {
                 sx0 = sx0.min(x);
                 sx1 = sx1.max(x);
                 sy0 = sy0.min(y);
                 sy1 = sy1.max(y);
+                mcx += x;
+                mcy += y;
+                mr_s += r;
+                mg_s += g;
+                mb_s += b;
             }
+            let mp_n = mouth_pts.len() as f64;
+            mcx /= mp_n;
+            mcy /= mp_n;
             let mw = sx1 - sx0;
             let mh = sy1 - sy0;
-            if mw >= 10.0 && mw <= fw * 0.42 && mh <= fh * 0.28 {
+            if mw >= min_mw && mw <= fw * 0.44 && mh <= fh * 0.30 {
                 verified_mouth_count = 1;
+                if !detected_dark_band {
+                    let mouth_k = nearest_palette_rgb(mr_s / mp_n, mg_s / mp_n, mb_s / mp_n);
+                    let skin_k = skin_k_votes
+                        .iter()
+                        .enumerate()
+                        .filter(|&(k, _)| k != mouth_k && k != 5)
+                        .max_by_key(|a| a.1)
+                        .map(|(k, _)| k)
+                        .unwrap_or(17);
+                    let m_rot = eye_tilt_deg.round() as i32;
+                    let m_rad = (m_rot as f64).to_radians();
+                    let m_nx = -m_rad.sin();
+                    let m_ny = m_rad.cos();
+                    let pink_pts: Vec<(f64, f64, f64, f64, f64)> = mouth_pts
+                        .iter()
+                        .copied()
+                        .filter(|&(_, _, r, g, b)| r >= 150.0 && r - g >= 38.0 && r - b >= 34.0)
+                        .collect();
+                    let fill_ratio = mouth_pts.len() as f64 / (mw * mh).max(1.0);
+                    let is_open_smile = mh >= 9.0
+                        && fill_ratio >= 0.42
+                        && pink_pts.len() * 3 >= mouth_pts.len()
+                        && pink_pts.len() >= 18;
+                    if is_open_smile {
+                        let (mut px0, mut px1, mut py0, mut py1) =
+                            (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+                        let (mut pcx, mut pcy, mut pr_s, mut pg_s, mut pb_s) = (0.0, 0.0, 0.0, 0.0, 0.0);
+                        for &(x, y, r, g, b) in &pink_pts {
+                            px0 = px0.min(x);
+                            px1 = px1.max(x);
+                            py0 = py0.min(y);
+                            py1 = py1.max(y);
+                            pcx += x;
+                            pcy += y;
+                            pr_s += r;
+                            pg_s += g;
+                            pb_s += b;
+                        }
+                        let pn = pink_pts.len() as f64;
+                        pcx /= pn;
+                        pcy /= pn;
+                        let pr_m = pr_s / pn;
+                        let pg_m = pg_s / pn;
+                        let pb_m = pb_s / pn;
+                        let base_pink_k = if pr_m >= 180.0 && pg_m >= 90.0 && pg_m <= 165.0 {
+                            0usize
+                        } else {
+                            let nk = nearest_palette_rgb(pr_m, pg_m, pb_m);
+                            if matches!(nk, 18 | 5 | 17) { 0usize } else { nk }
+                        };
+                        let pw = (px1 - px0 + 1.0).clamp(12.0, 34.0);
+                        let ph = (py1 - py0 + 1.0).clamp(10.0, 22.0);
+                        let mut best_open_gain = 4.0f64;
+                        let mut best_open_pair: Option<(SmoothStep, SmoothStep)> = None;
+                        // 用上方肤色椭圆紧凑反切出干净半圆开口微笑唇上沿，m_base 留作樱粉/朱红同形混色槽
+                        let cand_base = legalize_1280(
+                            SHAPE_ELLIPSE,
+                            base_pink_k,
+                            pcx,
+                            pcy,
+                            pw,
+                            ph,
+                            m_rot,
+                        );
+                        for &frac in &[0.46f64, 0.54, 0.62] {
+                            let off_up = (ph * frac).clamp(5.0, 10.0);
+                            let cand_cut = legalize_1280(
+                                SHAPE_ELLIPSE,
+                                skin_k,
+                                pcx - m_nx * off_up,
+                                pcy - m_ny * off_up,
+                                (pw * 1.06).max(MIN_SIZE),
+                                (ph * 0.85).clamp(MIN_SIZE, 18.0),
+                                m_rot,
+                            );
+                            let g = eval_pair_window_gain_1280(orig, skin_k, &cand_base, &cand_cut);
+                            if g > best_open_gain {
+                                best_open_gain = g;
+                                best_open_pair = Some((cand_base, cand_cut));
+                            }
+                        }
+                        if let Some((mut m_base, mut m_cut)) = best_open_pair {
+                            m_base.protected = true;
+                            m_cut.protected = true;
+                            face_mark_pairs.push((m_base, m_cut));
+                        } else {
+                            let mut m_base = cand_base;
+                            let mut m_cut = legalize_1280(
+                                SHAPE_ELLIPSE,
+                                skin_k,
+                                pcx - m_nx * (ph * 0.54).clamp(5.0, 9.5),
+                                pcy - m_ny * (ph * 0.54).clamp(5.0, 9.5),
+                                (pw * 1.06).max(MIN_SIZE),
+                                (ph * 0.85).clamp(MIN_SIZE, 18.0),
+                                m_rot,
+                            );
+                            m_base.protected = true;
+                            m_cut.protected = true;
+                            face_mark_pairs.push((m_base, m_cut));
+                        }
+                    } else {
+                        let arc_w = mw.clamp(14.0, 56.0);
+                        let mut best_m_gain = 4.0f64;
+                        let mut best_pair: Option<(SmoothStep, SmoothStep)> = None;
+                        for &arc_h in &[10.0f64, 10.6, 11.4] {
+                            let cand_base = legalize_1280(
+                                SHAPE_ELLIPSE,
+                                mouth_k,
+                                mcx,
+                                mcy,
+                                arc_w,
+                                arc_h,
+                                m_rot,
+                            );
+                            for &mag in &[6.8f64, 7.8, 8.4, 9.0, 9.6] {
+                                for &sgn in &[-1.0f64, 1.0] {
+                                    let off = mag * sgn;
+                                    let cand_cut = legalize_1280(
+                                        SHAPE_ELLIPSE,
+                                        skin_k,
+                                        mcx + m_nx * off,
+                                        mcy + m_ny * off,
+                                        (arc_w * 0.94).max(MIN_SIZE),
+                                        arc_h,
+                                        m_rot,
+                                    );
+                                    let g = eval_pair_window_gain_1280(orig, skin_k, &cand_base, &cand_cut);
+                                    if g > best_m_gain {
+                                        best_m_gain = g;
+                                        best_pair = Some((cand_base, cand_cut));
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((mut m_base, mut m_cut)) = best_pair {
+                            m_base.protected = true;
+                            m_cut.protected = true;
+                            face_mark_pairs.push((m_base, m_cut));
+                        }
+                    }
+                }
             }
         }
     }
 
     PortraitFeaturesResult {
         seeds: verified_steps,
+        face_mark_pairs,
         verified_eye_count,
         verified_mouth_count,
         face_box_1280: best_face_box,
@@ -2063,9 +2729,13 @@ struct SmoothCanvas {
     n: usize,
     s: usize,
     unit: f64,
+    ox: f64,
+    oy: f64,
     has_keep_bg: bool,
+    fg_centroid: (f64, f64),
     visible: Vec<bool>,
     orig_labels: Vec<u8>,
+    pix_weights: Vec<f64>,
     loss: Vec<Vec<f64>>,
     base_loss: Vec<f64>,
     costs: Vec<Vec<f64>>,
@@ -2073,6 +2743,7 @@ struct SmoothCanvas {
     owner: Vec<i32>,
     current: Vec<f64>,
     ridge_indices: Vec<usize>,
+    hair_skin_ridge_indices: Vec<usize>,
     ridge_normals: Vec<[f64; 2]>,
 }
 
@@ -2096,6 +2767,7 @@ impl SmoothCanvas {
 
         let mut weights = vec![2.5f64; n];
         let mut ridge_indices = Vec::new();
+        let mut hair_skin_ridge_indices = Vec::new();
         let mut luma = vec![0.0f64; n];
         for i in 0..n {
             let [r, g, b] = orig_grid.rgb[i];
@@ -2182,7 +2854,7 @@ impl SmoothCanvas {
                         loc_g = gd;
                     }
                 }
-                if is_ridge_px || loc_g > 28.0 {
+                    if is_ridge_px || loc_g > 28.0 {
                     ridge_indices.push(i);
                     let mut jxx = 0.0f64;
                     let mut jyy = 0.0f64;
@@ -2203,6 +2875,53 @@ impl SmoothCanvas {
                     }
                     let theta_n = 0.5 * (2.0 * jxy).atan2(jxx - jyy);
                     ridge_normals[i] = [theta_n.cos(), theta_n.sin()];
+                }
+                // 发际边界检测：识别白发/发影与皮肤交界像素，强化 4 栗褐 / 11 藏蓝细发丝隔离
+                if let Some(d) = draft {
+                    let px = (gx as usize).min(CANVAS_W as usize - 1);
+                    let py = (gy as usize).min(CANVAS_H as usize - 1);
+                    let di = py * CANVAS_W as usize + px;
+                    if let Some(reg) = d
+                        .label_map
+                        .get(di)
+                        .and_then(|&rid| if rid >= 0 { d.regions.get(rid as usize) } else { None })
+                    {
+                        use zx_core::palette::ColorSlot;
+                        let is_hair = matches!(reg.slot, ColorSlot::HairBase | ColorSlot::HairShadow);
+                        let is_skin = matches!(reg.slot, ColorSlot::Skin | ColorSlot::SkinShadow);
+                        if is_hair || is_skin {
+                            let mut adj_other = false;
+                            for (dx, dy) in [(-4isize, 0), (4, 0), (0, -4), (0, 4)] {
+                                let npx = (px as isize + dx).clamp(0, CANVAS_W as isize - 1) as usize;
+                                let npy = (py as isize + dy).clamp(0, CANVAS_H as isize - 1) as usize;
+                                let ndi = npy * CANVAS_W as usize + npx;
+                                if let Some(nreg) = d
+                                    .label_map
+                                    .get(ndi)
+                                    .and_then(|&rid| if rid >= 0 { d.regions.get(rid as usize) } else { None })
+                                {
+                                    if (is_hair && matches!(nreg.slot, ColorSlot::Skin | ColorSlot::SkinShadow))
+                                        || (is_skin && matches!(nreg.slot, ColorSlot::HairBase | ColorSlot::HairShadow))
+                                    {
+                                        adj_other = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if adj_other {
+                                hair_skin_ridge_indices.push(i);
+                                if !(is_ridge_px || loc_g > 28.0) {
+                                    ridge_indices.push(i);
+                                    let xl = if x > 0 { luma[i - 1] } else { luma[i] };
+                                    let xr = if x + 1 < w { luma[i + 1] } else { luma[i] };
+                                    let yu = if y > 0 { luma[i - w] } else { luma[i] };
+                                    let yd = if y + 1 < h { luma[i + w] } else { luma[i] };
+                                    let theta_n = (yd - yu).atan2(xr - xl);
+                                    ridge_normals[i] = [theta_n.cos(), theta_n.sin()];
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2229,13 +2948,40 @@ impl SmoothCanvas {
                     (ro, go, bo, 0.0)
                 };
                 let oma = 1.0 - alpha_d;
+                let [r_raw, g_raw, b_raw] = [ro, go, bo];
+                let raw_k_loc = nearest_palette_raw_rgb(r_raw, g_raw, b_raw);
+                let mut loc_g_chk = 0.0f64;
+                if matches!(raw_k_loc, 18 | 5) {
+                    let gx_w = i % w;
+                    let gy_w = i / w;
+                    for (nx, ny) in [
+                        (gx_w.saturating_sub(1), gy_w),
+                        ((gx_w + 1).min(w - 1), gy_w),
+                        (gx_w, gy_w.saturating_sub(1)),
+                        (gx_w, (gy_w + 1).min(h - 1)),
+                    ] {
+                        let [nr, ng, nb] = orig_grid.rgb[ny * w + nx];
+                        let gd = (((r_raw - nr).powi(2) + (g_raw - ng).powi(2) + (b_raw - nb).powi(2)) / 3.0).sqrt();
+                        if gd > loc_g_chk {
+                            loc_g_chk = gd;
+                        }
+                    }
+                }
+                let draft_k_loc = nearest_palette_raw_rgb(rd, gd, bd);
+                let penalize_aa_speckle = loc_g_chk >= 16.0
+                    && !is_warm_skin_rgb(r_raw, g_raw, b_raw)
+                    && matches!(raw_k_loc, 18 | 5)
+                    && !matches!(draft_k_loc, 18 | 5);
                 let mut min_d = f64::INFINITY;
                 let mut min_k = 0usize;
                 let mut max_d = 0.0f64;
                 let mut ds = [0.0f64; NUM_PALETTE];
                 for k in 0..NUM_PALETTE {
                     let pal = PALETTE_RGB[k];
-                    let bias = palette_penalty_bias(rh, gh, bh, k);
+                    let mut bias = palette_penalty_bias(rh, gh, bh, k);
+                    if penalize_aa_speckle && matches!(k, 18 | 5) {
+                        bias += 48.0;
+                    }
                     let d_orig =
                         color_diff(ro - pal[0] as f64, go - pal[1] as f64, bo - pal[2] as f64)
                             .sqrt();
@@ -2297,15 +3043,37 @@ impl SmoothCanvas {
             }
         }
 
+        let mut fg_cx_sum = 0.0f64;
+        let mut fg_cy_sum = 0.0f64;
+        let mut fg_cnt = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                if orig_grid.visible[y * w + x] {
+                    fg_cx_sum += (x as f64 + 0.5) * unit;
+                    fg_cy_sum += (y as f64 + 0.5) * unit;
+                    fg_cnt += 1;
+                }
+            }
+        }
+        let fg_centroid = if fg_cnt > 0 {
+            (fg_cx_sum / fg_cnt as f64, fg_cy_sum / fg_cnt as f64)
+        } else {
+            (CANVAS_W as f64 * 0.5, CANVAS_H as f64 * 0.5)
+        };
+
         Self {
             w,
             h,
             n,
             s,
             unit,
+            ox: 0.0,
+            oy: 0.0,
             has_keep_bg: bg_mode == BgMode::Keep,
+            fg_centroid,
             visible: orig_grid.visible.clone(),
             orig_labels,
+            pix_weights: weights,
             loss,
             base_loss,
             costs,
@@ -2313,8 +3081,366 @@ impl SmoothCanvas {
             owner,
             current,
             ridge_indices,
+            hair_skin_ridge_indices,
             ridge_normals,
         }
+    }
+
+    /// 构建 1280×960 原生像素级局部面部/细节精雕画布（`unit = 1.0`, 原点 `(rx0, ry0)`）。
+    #[allow(clippy::too_many_arguments)]
+    fn build_roi(
+        orig_1280: &RgbaImage,
+        hybrid_1280: &RgbaImage,
+        fg_mask_1280: &[u8],
+        draft: Option<&CelDraft>,
+        alpha_1280: &[f32],
+        bg_mode: BgMode,
+        bg_k: Option<usize>,
+        roi: [usize; 4],
+        face_box_1280: Option<[f64; 4]>,
+        verified_eye_boxes: &[[f64; 4]],
+        mouth_box_1280: Option<[f64; 4]>,
+    ) -> Self {
+        let [rx0, ry0, rx1, ry1] = roi;
+        let w = rx1.saturating_sub(rx0).max(1);
+        let h = ry1.saturating_sub(ry0).max(1);
+        let n = w * h;
+        let s = w + 1;
+        let unit = 1.0f64;
+        let ox = rx0 as f64;
+        let oy = ry0 as f64;
+        let cw = CANVAS_W as usize;
+
+        let mut visible = vec![false; n];
+        let mut orig_rgb = vec![[0.0f64; 3]; n];
+        let mut hybrid_rgb = vec![[0.0f64; 3]; n];
+        let mut draft_rgb = vec![[0.0f64; 3]; n];
+        let mut alpha_loc = vec![0.0f64; n];
+        let has_draft_rgba = draft.map_or(false, |d| {
+            d.cel_preview_rgba.width() == CANVAS_W && d.cel_preview_rgba.height() == CANVAS_H
+        });
+
+        for y in 0..h {
+            let fy = ry0 + y;
+            for x in 0..w {
+                let fx = rx0 + x;
+                let i = y * w + x;
+                let fi = fy * cw + fx;
+                visible[i] = bg_mode == BgMode::Keep || fg_mask_1280[fi] >= 128;
+                let p_o = orig_1280.get_pixel(fx as u32, fy as u32).0;
+                orig_rgb[i] = [p_o[0] as f64, p_o[1] as f64, p_o[2] as f64];
+                let p_h = hybrid_1280.get_pixel(fx as u32, fy as u32).0;
+                hybrid_rgb[i] = [p_h[0] as f64, p_h[1] as f64, p_h[2] as f64];
+                alpha_loc[i] = alpha_1280[fi] as f64;
+                if has_draft_rgba {
+                    if let Some(d) = draft {
+                        let p_d = d.cel_preview_rgba.get_pixel(fx as u32, fy as u32).0;
+                        draft_rgb[i] = [p_d[0] as f64, p_d[1] as f64, p_d[2] as f64];
+                    }
+                }
+            }
+        }
+
+        let mut weights = vec![16.0f64; n];
+        let mut ridge_indices = Vec::new();
+        let mut hair_skin_ridge_indices = Vec::new();
+        let mut luma = vec![0.0f64; n];
+        for i in 0..n {
+            let [r, g, b] = orig_rgb[i];
+            luma[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+        }
+        let mut ridge_normals = vec![[0.0f64, 1.0f64]; n];
+
+        for y in 0..h {
+            let fy = ry0 + y;
+            let gy = fy as f64 + 0.5;
+            for x in 0..w {
+                let fx = rx0 + x;
+                let gx = fx as f64 + 0.5;
+                let i = y * w + x;
+                if !visible[i] {
+                    weights[i] = 16.0;
+                    continue;
+                }
+                let fi = fy * cw + fx;
+                let [ro, go, bo] = orig_rgb[i];
+                let mut loc_g = 0.0f64;
+                for (nx, ny) in [
+                    (x.saturating_sub(1), y),
+                    ((x + 1).min(w - 1), y),
+                    (x, y.saturating_sub(1)),
+                    (x, (y + 1).min(h - 1)),
+                ] {
+                    let [nr, ng, nb] = orig_rgb[ny * w + nx];
+                    let gd = (((ro - nr).powi(2) + (go - ng).powi(2) + (bo - nb).powi(2)) / 3.0).sqrt();
+                    if gd > loc_g {
+                        loc_g = gd;
+                    }
+                }
+
+                let mut is_ridge_px = loc_g > 24.0;
+                if let Some(d) = draft {
+                    let tr_m = d.thin_ridge_mask.get(fi).copied().unwrap_or(0);
+                    let la_m = d.lineart_mask.get(fi).copied().unwrap_or(0);
+                    if tr_m > 110 || la_m > 110 {
+                        is_ridge_px = true;
+                    }
+                }
+
+                let in_eye = verified_eye_boxes
+                    .iter()
+                    .any(|&[ex0, ey0, ex1, ey1]| gx >= ex0 && gx <= ex1 && gy >= ey0 && gy <= ey1);
+                let in_mouth = mouth_box_1280
+                    .map_or(false, |[mx0, my0, mx1, my1]| gx >= mx0 && gx <= mx1 && gy >= my0 && gy <= my1);
+                let in_face_pad = face_box_1280.map_or(true, |[fx0, fy0, fx1, fy1]| {
+                    gx >= fx0 - 12.0 && gx <= fx1 + 12.0 && gy >= fy0 - 12.0 && gy <= fy1 + 16.0
+                });
+
+                // 解剖显著性分层赋权：双眼 150x / 嘴部 135x / 细眉双眼皮指缝发丝 90x / 肤色轮廓 42x
+                let mut wt: f64 = if in_eye {
+                    150.0
+                } else if in_mouth {
+                    135.0
+                } else if is_ridge_px && in_face_pad {
+                    90.0
+                } else if in_face_pad {
+                    42.0
+                } else if is_ridge_px {
+                    55.0
+                } else {
+                    18.0
+                };
+                if in_face_pad
+                    && !in_eye
+                    && !in_mouth
+                    && ((x > 0 && !visible[i - 1])
+                        || (x + 1 < w && !visible[i + 1])
+                        || (y > 0 && !visible[i - w])
+                        || (y + 1 < h && !visible[i + w]))
+                {
+                    wt = wt.max(48.0);
+                }
+                weights[i] = wt;
+
+                if is_ridge_px {
+                    ridge_indices.push(i);
+                    let mut jxx = 0.0f64;
+                    let mut jyy = 0.0f64;
+                    let mut jxy = 0.0f64;
+                    for wy in y.saturating_sub(2)..=(y + 2).min(h - 1) {
+                        for wx in x.saturating_sub(2)..=(x + 2).min(w - 1) {
+                            let wi = wy * w + wx;
+                            let xl = if wx > 0 { luma[wi - 1] } else { luma[wi] };
+                            let xr = if wx + 1 < w { luma[wi + 1] } else { luma[wi] };
+                            let yu = if wy > 0 { luma[wi - w] } else { luma[wi] };
+                            let yd = if wy + 1 < h { luma[wi + w] } else { luma[wi] };
+                            let gx_l = (xr - xl) * 0.5;
+                            let gy_l = (yd - yu) * 0.5;
+                            jxx += gx_l * gx_l;
+                            jyy += gy_l * gy_l;
+                            jxy += gx_l * gy_l;
+                        }
+                    }
+                    let theta_n = 0.5 * (2.0 * jxy).atan2(jxx - jyy);
+                    ridge_normals[i] = [theta_n.cos(), theta_n.sin()];
+                }
+                if let Some(d) = draft {
+                    if let Some(reg) = d
+                        .label_map
+                        .get(fi)
+                        .and_then(|&rid| if rid >= 0 { d.regions.get(rid as usize) } else { None })
+                    {
+                        use zx_core::palette::ColorSlot;
+                        let is_hair = matches!(reg.slot, ColorSlot::HairBase | ColorSlot::HairShadow);
+                        let is_skin = matches!(reg.slot, ColorSlot::Skin | ColorSlot::SkinShadow);
+                        if is_hair || is_skin {
+                            let mut adj_other = false;
+                            for (dx, dy) in [(-4isize, 0), (4, 0), (0, -4), (0, 4)] {
+                                let npx = (fx as isize + dx).clamp(0, CANVAS_W as isize - 1) as usize;
+                                let npy = (fy as isize + dy).clamp(0, CANVAS_H as isize - 1) as usize;
+                                let ndi = npy * cw + npx;
+                                if let Some(nreg) = d
+                                    .label_map
+                                    .get(ndi)
+                                    .and_then(|&rid| if rid >= 0 { d.regions.get(rid as usize) } else { None })
+                                {
+                                    if (is_hair && matches!(nreg.slot, ColorSlot::Skin | ColorSlot::SkinShadow))
+                                        || (is_skin && matches!(nreg.slot, ColorSlot::HairBase | ColorSlot::HairShadow))
+                                    {
+                                        adj_other = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if adj_other {
+                                hair_skin_ridge_indices.push(i);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut loss = vec![vec![0.0f64; n]; NUM_PALETTE];
+        let mut base_loss = vec![0.0f64; n];
+        let mut orig_labels = vec![EMPTY_COLOR as u8; n];
+
+        for i in 0..n {
+            let wt = weights[i];
+            if !visible[i] {
+                for k in 0..NUM_PALETTE {
+                    loss[k][i] = TRANSPARENT_SPILL_PENALTY * wt;
+                }
+                base_loss[i] = 0.0;
+            } else {
+                let [ro, go, bo] = orig_rgb[i];
+                let [rh, gh, bh] = hybrid_rgb[i];
+                let (rd, gd, bd, alpha_d) = if has_draft_rgba {
+                    let [dr, dgr, db] = draft_rgb[i];
+                    (dr, dgr, db, alpha_loc[i])
+                } else {
+                    (ro, go, bo, 0.0)
+                };
+                let oma = 1.0 - alpha_d;
+                let raw_k_loc = nearest_palette_raw_rgb(ro, go, bo);
+                let mut loc_g_chk = 0.0f64;
+                if matches!(raw_k_loc, 18 | 5) {
+                    let gx_w = i % w;
+                    let gy_w = i / w;
+                    for (nx, ny) in [
+                        (gx_w.saturating_sub(1), gy_w),
+                        ((gx_w + 1).min(w - 1), gy_w),
+                        (gx_w, gy_w.saturating_sub(1)),
+                        (gx_w, (gy_w + 1).min(h - 1)),
+                    ] {
+                        let [nr, ng, nb] = orig_rgb[ny * w + nx];
+                        let gd = (((ro - nr).powi(2) + (go - ng).powi(2) + (bo - nb).powi(2)) / 3.0).sqrt();
+                        if gd > loc_g_chk {
+                            loc_g_chk = gd;
+                        }
+                    }
+                }
+                let draft_k_loc = nearest_palette_raw_rgb(rd, gd, bd);
+                let penalize_aa_speckle = loc_g_chk >= 16.0
+                    && !is_warm_skin_rgb(ro, go, bo)
+                    && matches!(raw_k_loc, 18 | 5)
+                    && !matches!(draft_k_loc, 18 | 5);
+                let mut min_d = f64::INFINITY;
+                let mut min_k = 0usize;
+                let mut max_d = 0.0f64;
+                let mut ds = [0.0f64; NUM_PALETTE];
+                for k in 0..NUM_PALETTE {
+                    let pal = PALETTE_RGB[k];
+                    let mut bias = palette_penalty_bias(rh, gh, bh, k);
+                    if penalize_aa_speckle && matches!(k, 18 | 5) {
+                        bias += 48.0;
+                    }
+                    let d_orig =
+                        color_diff(ro - pal[0] as f64, go - pal[1] as f64, bo - pal[2] as f64)
+                            .sqrt();
+                    let d_draft = if alpha_d > 0.0 {
+                        color_diff(rd - pal[0] as f64, gd - pal[1] as f64, bd - pal[2] as f64)
+                            .sqrt()
+                    } else {
+                        d_orig
+                    };
+                    let d = (alpha_d * d_draft + oma * d_orig + bias) * wt;
+                    ds[k] = d;
+                    if d < min_d {
+                        min_d = d;
+                        min_k = k;
+                    }
+                    if d > max_d {
+                        max_d = d;
+                    }
+                }
+                orig_labels[i] = min_k as u8;
+                for k in 0..NUM_PALETTE {
+                    loss[k][i] = ds[k] - min_d;
+                }
+                if let Some(bk) = bg_k {
+                    base_loss[i] = loss[bk][i];
+                } else if bg_mode == BgMode::Transparent {
+                    let uncovered_cost = max_d.max(4500.0 * wt);
+                    base_loss[i] = uncovered_cost - min_d;
+                }
+            }
+        }
+
+        let mut costs = vec![vec![0.0f64; h * s]; NUM_PALETTE];
+        costs.par_iter_mut().enumerate().for_each(|(k, table)| {
+            let lk = &loss[k];
+            for y in 0..h {
+                let row_in = y * w;
+                let row_out = y * s;
+                let mut acc = 0.0f64;
+                table[row_out] = 0.0;
+                for x in 0..w {
+                    acc += lk[row_in + x];
+                    table[row_out + x + 1] = acc;
+                }
+            }
+        });
+
+        let err = base_loss.clone();
+        let owner = vec![-1i32; n];
+        let mut current = vec![0.0f64; h * s];
+        for y in 0..h {
+            let row_in = y * w;
+            let row_out = y * s;
+            let mut acc = 0.0f64;
+            for x in 0..w {
+                acc += err[row_in + x];
+                current[row_out + x + 1] = acc;
+            }
+        }
+
+        let mut fg_cx_sum = 0.0f64;
+        let mut fg_cy_sum = 0.0f64;
+        let mut fg_cnt = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                if visible[y * w + x] {
+                    fg_cx_sum += (x as f64 + 0.5) * unit + ox;
+                    fg_cy_sum += (y as f64 + 0.5) * unit + oy;
+                    fg_cnt += 1;
+                }
+            }
+        }
+        let fg_centroid = if fg_cnt > 0 {
+            (fg_cx_sum / fg_cnt as f64, fg_cy_sum / fg_cnt as f64)
+        } else {
+            (ox + w as f64 * 0.5, oy + h as f64 * 0.5)
+        };
+
+        Self {
+            w,
+            h,
+            n,
+            s,
+            unit,
+            ox,
+            oy,
+            has_keep_bg: bg_mode == BgMode::Keep,
+            fg_centroid,
+            visible,
+            orig_labels,
+            pix_weights: weights,
+            loss,
+            base_loss,
+            costs,
+            err,
+            owner,
+            current,
+            ridge_indices,
+            hair_skin_ridge_indices,
+            ridge_normals,
+        }
+    }
+
+    #[inline]
+    fn compute_canvas(&self, spans: &mut ScanSpans, step: &SmoothStep) {
+        spans.compute_at(step, self.w, self.h, self.unit, self.ox, self.oy);
     }
 
     #[inline]
@@ -2424,8 +3550,127 @@ impl SmoothCanvas {
         spill_px > 0 && spill_px * 1000 > vis_gain_px * 15
     }
 
+    /// 五官防覆写与防眼部竖条/灰杠切穿门控（不修改 $O(H)$ `eval_best_color` 扫描线）：
+    /// 1. 当 `area >= 1200` 大块覆盖 `verified_eye_boxes`/`mouth_box` 内 `protected` 正确像素比例 `> 25%` 且未显著降低净误差；
+    /// 2. 或当任意非高亮/非保护层（`area >= 120`，不论肤色还是灰影色）切入任一 `verified_eye_boxes` 中心 60% 核心区
+    ///    并覆盖 `> 12%` 受保护虹膜/高光/眼白正确像素时，返回需要退避的最小 `protected` 层索引 `Some(first_prot_pos)`。
+    fn check_face_overwrite_gate(
+        &self,
+        cand: &SmoothStep,
+        steps: &[SmoothStep],
+        verified_eye_boxes: &[[f64; 4]],
+        mouth_box: Option<[f64; 4]>,
+    ) -> Option<usize> {
+        let area = cand.w * cand.h;
+        if cand.full_bg || cand.is_highlight || cand.protected || cand.is_face_base || area < 120.0 {
+            return None;
+        }
+        if verified_eye_boxes.is_empty() && mouth_box.is_none() {
+            return None;
+        }
+        let rad = 0.5 * cand.w.hypot(cand.h) + 2.0;
+        let cx0 = cand.cx - rad;
+        let cy0 = cand.cy - rad;
+        let cx1 = cand.cx + rad;
+        let cy1 = cand.cy + rad;
+        let intersects_box = |b: [f64; 4]| cx0 < b[2] && cx1 > b[0] && cy0 < b[3] && cy1 > b[1];
+        let eye_core_box = |b: [f64; 4]| {
+            let bw = b[2] - b[0];
+            let bh = b[3] - b[1];
+            [
+                b[0] + bw * 0.20,
+                b[1] + bh * 0.20,
+                b[2] - bw * 0.20,
+                b[3] - bh * 0.20,
+            ]
+        };
+        let hits_eye = verified_eye_boxes.iter().any(|&b| intersects_box(b));
+        let hits_eye_core = verified_eye_boxes
+            .iter()
+            .any(|&b| intersects_box(eye_core_box(b)));
+        let hits_mouth = mouth_box.map_or(false, intersects_box);
+        if area < 140.0 && !hits_eye_core && !hits_mouth {
+            return None;
+        }
+        if !hits_eye && !hits_mouth {
+            return None;
+        }
+
+        let mut spans = ScanSpans::new(self.h);
+        self.compute_canvas(&mut spans, cand);
+        let lk = &self.loss[cand.k];
+        let mut roi_total = 0usize;
+        let mut prot_correct_covered = 0usize;
+        let mut core_total = 0usize;
+        let mut core_prot_covered = 0usize;
+        let mut roi_net_gain = 0.0f64;
+        let mut roi_wt_sum = 0.0f64;
+        let mut min_prot_idx = usize::MAX;
+
+        spans.for_each_row(|y, l, r| {
+            let gy = (y as f64 + 0.5) * self.unit + self.oy;
+            let row = y * self.w;
+            for x in l..r {
+                let gx = (x as f64 + 0.5) * self.unit + self.ox;
+                let in_eye = verified_eye_boxes
+                    .iter()
+                    .any(|&[x0, y0, x1, y1]| gx >= x0 && gx <= x1 && gy >= y0 && gy <= y1);
+                let in_core = verified_eye_boxes.iter().any(|&b| {
+                    let [x0, y0, x1, y1] = eye_core_box(b);
+                    gx >= x0 && gx <= x1 && gy >= y0 && gy <= y1
+                });
+                let in_mouth = mouth_box
+                    .map_or(false, |[x0, y0, x1, y1]| gx >= x0 && gx <= x1 && gy >= y0 && gy <= y1);
+                if !in_eye && !in_mouth {
+                    continue;
+                }
+                roi_total += 1;
+                if in_core {
+                    core_total += 1;
+                }
+                let i = row + x;
+                let wt_i = self.pix_weights[i].max(1.0);
+                roi_wt_sum += wt_i;
+                let diff = self.err[i] - lk[i];
+                roi_net_gain += diff;
+                let ow = self.owner[i];
+                if ow >= 0 && (ow as usize) < steps.len() {
+                    let ow_u = ow as usize;
+                    if steps[ow_u].protected {
+                        min_prot_idx = min_prot_idx.min(ow_u);
+                        if self.err[i] <= 12.0 * wt_i || diff < 0.0 {
+                            prot_correct_covered += 1;
+                            if in_core {
+                                core_prot_covered += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        if min_prot_idx < steps.len()
+            && ((hits_eye_core && core_prot_covered > 0)
+                || (area >= 140.0
+                    && roi_total > 0
+                    && prot_correct_covered * 100 > roi_total * 12
+                    && roi_net_gain <= roi_wt_sum * 10.0)
+                || ((hits_eye_core || hits_mouth)
+                    && (core_total > 0 || roi_total > 0)
+                    && matches!(cand.k, 18 | 5))
+                || (hits_mouth
+                    && roi_total > 0
+                    && prot_correct_covered * 100 > roi_total * 12
+                    && roi_net_gain <= roi_wt_sum * 12.0))
+        {
+            Some(min_prot_idx)
+        } else {
+            None
+        }
+    }
+
     fn apply_top_step(&mut self, step: &SmoothStep, idx: i32, spans: &mut ScanSpans) {
-        spans.compute(step, self.w, self.h, self.unit);
+        self.compute_canvas(spans, step);
         let lk = &self.loss[step.k];
         spans.for_each_row(|y, l, r| {
             let row = y * self.w;
@@ -2445,20 +3690,31 @@ impl SmoothCanvas {
         min_pos: usize,
         spans: &mut ScanSpans,
     ) -> (usize, f64) {
-        spans.compute(step, self.w, self.h, self.unit);
+        self.eval_under_best_pos_capped(step, num_steps, min_pos, spans)
+    }
+
+    fn eval_under_best_pos_capped(
+        &self,
+        step: &SmoothStep,
+        max_pos: usize,
+        min_pos: usize,
+        spans: &mut ScanSpans,
+    ) -> (usize, f64) {
+        let cap = max_pos;
+        self.compute_canvas(spans, step);
         let lk = &self.loss[step.k];
-        let mut gains = vec![0.0f64; num_steps + 1];
+        let mut gains = vec![0.0f64; cap + 1];
         spans.for_each_row(|y, l, r| {
             let row = y * self.w;
             for x in l..r {
                 let i = row + x;
                 let ow = self.owner[i];
-                let slot = (ow + 1).clamp(0, num_steps as i32) as usize;
+                let slot = (ow + 1).clamp(0, cap as i32) as usize;
                 gains[slot] += self.err[i] - lk[i];
             }
         });
         let mut acc = 0.0f64;
-        let mut best_pos = min_pos.min(num_steps);
+        let mut best_pos = min_pos.min(cap);
         let mut best_gain = f64::NEG_INFINITY;
         for (pos, &g) in gains.iter().enumerate() {
             acc += g;
@@ -2483,7 +3739,7 @@ impl SmoothCanvas {
     ) -> (SmoothStep, f64, f64) {
         let pos_i = pos as i32;
         let pick_best_k_u = |cand: &SmoothStep, sp: &mut ScanSpans| -> (usize, f64) {
-            sp.compute(cand, self.w, self.h, self.unit);
+            self.compute_canvas(sp, cand);
             let mut k_gains = [0.0f64; NUM_PALETTE];
             sp.for_each_row(|y, l, r| {
                 let row = y * self.w;
@@ -2514,7 +3770,7 @@ impl SmoothCanvas {
         let bias = shape_mode_bias(best.shape_id, mode);
 
         let eval_u = |cand: &SmoothStep, sp: &mut ScanSpans| -> f64 {
-            sp.compute(cand, self.w, self.h, self.unit);
+            self.compute_canvas(sp, cand);
             let lk = &self.loss[cand.k];
             let mut g = 0.0f64;
             sp.for_each_row(|y, l, r| {
@@ -2587,7 +3843,7 @@ impl SmoothCanvas {
         }
         let (final_k, final_raw) = pick_best_k_u(&best, spans);
         best.k = final_k;
-        spans.compute(&best, self.w, self.h, self.unit);
+        self.compute_canvas(spans, &best);
         if self.exceeds_transparent_spill(spans, pos_i) {
             return (best, f64::NEG_INFINITY, f64::NEG_INFINITY);
         }
@@ -2601,7 +3857,7 @@ impl SmoothCanvas {
                 *ow += 1;
             }
         }
-        spans.compute(step, self.w, self.h, self.unit);
+        self.compute_canvas(spans, step);
         let lk = &self.loss[step.k];
         spans.for_each_row(|y, l, r| {
             let row = y * self.w;
@@ -2632,7 +3888,7 @@ impl SmoothCanvas {
             if st.full_bg {
                 continue;
             }
-            spans.compute(st, self.w, self.h, self.unit);
+            self.compute_canvas(spans, st);
             let lk = &self.loss[st.k];
             let ow = idx as i32;
             spans.for_each_row(|y, l, r| {
@@ -2673,14 +3929,48 @@ fn point_in_box(cx: f64, cy: f64, b: Option<[f64; 4]>) -> bool {
     }
 }
 
-/// 从 `simplify_structure` 挖掘连通域 PCA 种子、3点 RANSAC 圆弧/凹弧反切 (`curves`/`anchors`) 与局部暗点 (`marks=3`)。
-fn extract_structure_seeds(st: &StructureInfo) -> (Vec<SmoothStep>, Vec<SmoothStep>) {
+/// 精确旋转包围盒重叠判定：任何非全画布背景 (`area < 0.45 * canvas_area`) 的形状
+/// 只要与 `face_box`、`verified_eye_boxes` 或 `mouth_box` 相交，即严禁使用 `SHAPE_RECT`。
+#[inline]
+fn step_overlaps_face_or_eyes(
+    step: &SmoothStep,
+    face_box: Option<[f64; 4]>,
+    eye_boxes: &[[f64; 4]],
+    mouth_box: Option<[f64; 4]>,
+) -> bool {
+    if step.full_bg || step.w * step.h >= 0.45 * (CANVAS_W as f64 * CANVAS_H as f64) {
+        return false;
+    }
+    let rad = (step.rot as f64).to_radians();
+    let cs = rad.cos().abs();
+    let sn = rad.sin().abs();
+    let hx = 0.5 * (cs * step.w + sn * step.h) + 2.0;
+    let hy = 0.5 * (sn * step.w + cs * step.h) + 2.0;
+    let sx0 = step.cx - hx;
+    let sy0 = step.cy - hy;
+    let sx1 = step.cx + hx;
+    let sy1 = step.cy + hy;
+    let hit = |b: [f64; 4]| sx0 < b[2] && sx1 > b[0] && sy0 < b[3] && sy1 > b[1];
+    face_box.map_or(false, hit)
+        || eye_boxes.iter().any(|&b| hit(b))
+        || mouth_box.map_or(false, hit)
+}
+
+/// 从 `simplify_structure` 挖掘连通域 PCA 种子、3点 RANSAC 圆弧/凹弧反切 (`curves`/`anchors`)、
+/// 局部暗点 (`marks=3`) 与 `Outline-Under-Fill` 闭合描边底框对。
+fn extract_structure_seeds(
+    st: &StructureInfo,
+    face_box_1280: Option<[f64; 4]>,
+    verified_eye_boxes: &[[f64; 4]],
+    mouth_box_1280: Option<[f64; 4]>,
+) -> (Vec<SmoothStep>, Vec<SmoothStep>, Vec<(SmoothStep, SmoothStep)>) {
     let w = st.w;
     let h = st.h;
     let n = w * h;
     let mut visited = vec![false; n];
     let mut seeds = Vec::with_capacity(256);
     let mut accents = Vec::with_capacity(24);
+    let mut outline_pairs: Vec<(SmoothStep, SmoothStep)> = Vec::with_capacity(32);
     let mut q = Vec::with_capacity(1024);
 
     for start in 0..n {
@@ -2768,7 +4058,7 @@ fn extract_structure_seeds(st: &StructureInfo) -> (Vec<SmoothStep>, Vec<SmoothSt
         } else {
             seeds.push(ell);
             if q.len() >= 40 {
-                seeds.push(legalize_1280(
+                let rect_cand = legalize_1280(
                     SHAPE_RECT,
                     k,
                     mx * STRUCT_UNIT,
@@ -2776,7 +4066,15 @@ fn extract_structure_seeds(st: &StructureInfo) -> (Vec<SmoothStep>, Vec<SmoothSt
                     maj * STRUCT_UNIT,
                     min_ax * STRUCT_UNIT,
                     rot,
-                ));
+                );
+                if !step_overlaps_face_or_eyes(
+                    &rect_cand,
+                    face_box_1280,
+                    verified_eye_boxes,
+                    mouth_box_1280,
+                ) {
+                    seeds.push(rect_cand);
+                }
             }
         }
 
@@ -2850,9 +4148,45 @@ fn extract_structure_seeds(st: &StructureInfo) -> (Vec<SmoothStep>, Vec<SmoothSt
                 }
             }
         }
+
+        // Outline-Under-Fill 底框先行：带强深色轮廓的闭环体，优先生成放大 14..18px 的 19 炭黑 / 4 栗褐底框 + 内填色块对
+        if !is_accent_comp && q.len() >= 120 && border_pts.len() >= 16 && !matches!(k, 19 | 4) {
+            let mut dark_border = 0usize;
+            let mut vote_19 = 0usize;
+            let mut vote_4 = 0usize;
+            for &(_, _, nlbl) in &border_pts {
+                if nlbl >= 0 && (nlbl as usize) < st.colors.len() {
+                    let nc = st.colors[nlbl as usize];
+                    let lum = 0.299 * nc[0] + 0.587 * nc[1] + 0.114 * nc[2];
+                    if lum <= 84.0 {
+                        dark_border += 1;
+                        let nk = nearest_palette_rgb(nc[0], nc[1], nc[2]);
+                        if nk == 4 {
+                            vote_4 += 1;
+                        } else {
+                            vote_19 += 1;
+                        }
+                    }
+                }
+            }
+            if dark_border * 100 >= border_pts.len() * 28 {
+                let dark_k = if vote_4 > vote_19 { 4 } else { 19 };
+                let mut o_base = legalize_1280(
+                    SHAPE_ELLIPSE,
+                    dark_k,
+                    mx * STRUCT_UNIT,
+                    my * STRUCT_UNIT,
+                    maj * STRUCT_UNIT + 16.0,
+                    min_ax * STRUCT_UNIT + 16.0,
+                    rot,
+                );
+                o_base.is_outline_base = true;
+                outline_pairs.push((o_base, ell));
+            }
+        }
     }
 
-    (seeds, accents)
+    (seeds, accents, outline_pairs)
 }
 
 fn refine_top_candidate(
@@ -2860,22 +4194,84 @@ fn refine_top_candidate(
     init: SmoothStep,
     mode: SolverMode,
     face_box_1280: Option<[f64; 4]>,
+    verified_eye_boxes: &[[f64; 4]],
+    mouth_box_1280: Option<[f64; 4]>,
     exact: bool,
+    is_master: bool,
 ) -> (SmoothStep, f64, f64) {
     let mut spans = ScanSpans::new(canvas.h);
     let mut best = init;
-    spans.compute(&best, canvas.w, canvas.h, canvas.unit);
-    let (mut best_k, mut best_raw) = if init.is_highlight {
+    if best.shape_id == SHAPE_RECT
+        && step_overlaps_face_or_eyes(&best, face_box_1280, verified_eye_boxes, mouth_box_1280)
+    {
+        best.shape_id = SHAPE_ELLIPSE;
+    }
+
+    // transparent 模式下若初始种子超限，先向前景质心收缩/平移拉回合法域，避免末尾突然清零触发早停
+    canvas.compute_canvas(&mut spans, &best);
+    if !canvas.has_keep_bg && canvas.exceeds_transparent_spill(&spans, i32::MAX) {
+        let (fcx, fcy) = canvas.fg_centroid;
+        let mut pulled: Option<SmoothStep> = None;
+        'pull_outer: for &scale in &[0.86, 0.72, 0.58, 0.44] {
+            for &t in &[0.0, 0.22, 0.45, 0.70] {
+                let mut cand = legalize_1280(
+                    best.shape_id,
+                    best.k,
+                    best.cx + (fcx - best.cx) * t,
+                    best.cy + (fcy - best.cy) * t,
+                    (best.w * scale).max(MIN_SIZE),
+                    (best.h * scale).max(MIN_SIZE),
+                    best.rot,
+                );
+                cand.is_highlight = init.is_highlight;
+                cand.protected = init.protected;
+                cand.is_outline_base = init.is_outline_base;
+                cand.is_face_base = init.is_face_base;
+                if cand.shape_id == SHAPE_RECT
+                    && step_overlaps_face_or_eyes(
+                        &cand,
+                        face_box_1280,
+                        verified_eye_boxes,
+                        mouth_box_1280,
+                    )
+                {
+                    cand.shape_id = SHAPE_ELLIPSE;
+                }
+                canvas.compute_canvas(&mut spans, &cand);
+                if !canvas.exceeds_transparent_spill(&spans, i32::MAX) {
+                    pulled = Some(cand);
+                    break 'pull_outer;
+                }
+            }
+        }
+        match pulled {
+            Some(p) => {
+                best = p;
+                canvas.compute_canvas(&mut spans, &best);
+            }
+            None => {
+                return (best, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            }
+        }
+    }
+
+    let keep_fixed_k = init.is_highlight || init.is_face_base;
+    let (mut best_k, mut best_raw) = if keep_fixed_k {
         (init.k, canvas.eval_color(&spans, init.k))
     } else {
         canvas.eval_best_color(&spans)
     };
     best.k = best_k;
     best.is_highlight = init.is_highlight;
+    best.protected = init.protected;
+    best.is_outline_base = init.is_outline_base;
+    best.is_face_base = init.is_face_base;
     let mut best_score = best_raw * shape_mode_bias(best.shape_id, mode);
 
     let step_sizes: &[f64] = if exact {
-        &[6.0, 2.5, 1.0]
+        &[10.0, 4.0, 2.0, 1.0]
+    } else if is_master {
+        &[24.0, 12.0, 6.0, 3.0, 1.0]
     } else {
         &[36.0, 16.0, 7.0, 3.0, 1.0]
     };
@@ -2886,7 +4282,7 @@ fn refine_top_candidate(
         while improved && iters < 10 {
             improved = false;
             iters += 1;
-            for &(dcx, dcy, dw, dh) in &[
+            let base_deltas: [(f64, f64, f64, f64); 12] = [
                 (d, 0.0, 0.0, 0.0),
                 (-d, 0.0, 0.0, 0.0),
                 (0.0, d, 0.0, 0.0),
@@ -2899,7 +4295,19 @@ fn refine_top_candidate(
                 (-d * 0.5, 0.0, d, 0.0),
                 (0.0, d * 0.5, 0.0, d),
                 (0.0, -d * 0.5, 0.0, d),
-            ] {
+            ];
+            let coupled_deltas: [(f64, f64, f64, f64); 2] = [
+                (0.0, 0.0, d, -d),
+                (0.0, 0.0, -d, d),
+            ];
+            let iter_deltas = base_deltas
+                .iter()
+                .chain(if is_master && !exact {
+                    coupled_deltas.iter()
+                } else {
+                    [].iter()
+                });
+            for &(dcx, dcy, dw, dh) in iter_deltas {
                 let mut cand = legalize_1280(
                     best.shape_id,
                     best.k,
@@ -2910,8 +4318,24 @@ fn refine_top_candidate(
                     best.rot,
                 );
                 cand.is_highlight = init.is_highlight;
-                spans.compute(&cand, canvas.w, canvas.h, canvas.unit);
-                let (ck, raw) = if init.is_highlight {
+                cand.protected = init.protected;
+                cand.is_outline_base = init.is_outline_base;
+                cand.is_face_base = init.is_face_base;
+                if cand.shape_id == SHAPE_RECT
+                    && step_overlaps_face_or_eyes(
+                        &cand,
+                        face_box_1280,
+                        verified_eye_boxes,
+                        mouth_box_1280,
+                    )
+                {
+                    continue;
+                }
+                canvas.compute_canvas(&mut spans, &cand);
+                if !canvas.has_keep_bg && canvas.exceeds_transparent_spill(&spans, i32::MAX) {
+                    continue;
+                }
+                let (ck, raw) = if keep_fixed_k {
                     (init.k, canvas.eval_color(&spans, init.k))
                 } else {
                     canvas.eval_best_color(&spans)
@@ -2929,7 +4353,13 @@ fn refine_top_candidate(
         }
     }
 
-    let rot_steps: &[i32] = if exact { &[6, 2, 1] } else { &[24, 9, 3, 1] };
+    let rot_steps: &[i32] = if exact {
+        &[12, 5, 2, 1]
+    } else if is_master {
+        &[30, 12, 5, 2, 1]
+    } else {
+        &[24, 9, 3, 1]
+    };
     for &dr in rot_steps {
         for sign in [-1, 1] {
             let mut cand = legalize_1280(
@@ -2942,8 +4372,24 @@ fn refine_top_candidate(
                 best.rot + sign * dr,
             );
             cand.is_highlight = init.is_highlight;
-            spans.compute(&cand, canvas.w, canvas.h, canvas.unit);
-            let (ck, raw) = if init.is_highlight {
+            cand.protected = init.protected;
+            cand.is_outline_base = init.is_outline_base;
+            cand.is_face_base = init.is_face_base;
+            if cand.shape_id == SHAPE_RECT
+                && step_overlaps_face_or_eyes(
+                    &cand,
+                    face_box_1280,
+                    verified_eye_boxes,
+                    mouth_box_1280,
+                )
+            {
+                continue;
+            }
+            canvas.compute_canvas(&mut spans, &cand);
+            if !canvas.has_keep_bg && canvas.exceeds_transparent_spill(&spans, i32::MAX) {
+                continue;
+            }
+            let (ck, raw) = if keep_fixed_k {
                 (init.k, canvas.eval_color(&spans, init.k))
             } else {
                 canvas.eval_best_color(&spans)
@@ -2959,18 +4405,33 @@ fn refine_top_candidate(
         }
     }
 
-    // 尝试同位置切换简洁凸几何基元（脸部区域 SmoothVector 禁用 SHAPE_RECT 方形砖）
-    let in_face = mode == SolverMode::SmoothVector && point_in_box(best.cx, best.cy, face_box_1280);
+    // 尝试同位置切换简洁凸几何基元（面部与眼眶区域严禁 SHAPE_RECT）
+    let hits_face = step_overlaps_face_or_eyes(
+        &best,
+        face_box_1280,
+        verified_eye_boxes,
+        mouth_box_1280,
+    );
     let alt_shapes = if mode == SolverMode::FineCarve {
-        &[
-            SHAPE_ELLIPSE,
-            SHAPE_RECT,
-            SHAPE_TRIANGLE,
-            SHAPE_TRAPEZOID,
-            SHAPE_PARALLELOGRAM,
-            SHAPE_HEXAGON,
-        ][..]
-    } else if in_face {
+        if hits_face {
+            &[
+                SHAPE_ELLIPSE,
+                SHAPE_TRIANGLE,
+                SHAPE_TRAPEZOID,
+                SHAPE_PARALLELOGRAM,
+                SHAPE_HEXAGON,
+            ][..]
+        } else {
+            &[
+                SHAPE_ELLIPSE,
+                SHAPE_RECT,
+                SHAPE_TRIANGLE,
+                SHAPE_TRAPEZOID,
+                SHAPE_PARALLELOGRAM,
+                SHAPE_HEXAGON,
+            ][..]
+        }
+    } else if hits_face {
         &[
             SHAPE_ELLIPSE,
             SHAPE_TRIANGLE,
@@ -2992,8 +4453,24 @@ fn refine_top_candidate(
         }
         let mut cand = legalize_1280(sid, best.k, best.cx, best.cy, best.w, best.h, best.rot);
         cand.is_highlight = init.is_highlight;
-        spans.compute(&cand, canvas.w, canvas.h, canvas.unit);
-        let (ck, raw) = if init.is_highlight {
+        cand.protected = init.protected;
+        cand.is_outline_base = init.is_outline_base;
+        cand.is_face_base = init.is_face_base;
+        if cand.shape_id == SHAPE_RECT
+            && step_overlaps_face_or_eyes(
+                &cand,
+                face_box_1280,
+                verified_eye_boxes,
+                mouth_box_1280,
+            )
+        {
+            continue;
+        }
+        canvas.compute_canvas(&mut spans, &cand);
+        if !canvas.has_keep_bg && canvas.exceeds_transparent_spill(&spans, i32::MAX) {
+            continue;
+        }
+        let (ck, raw) = if keep_fixed_k {
             (init.k, canvas.eval_color(&spans, init.k))
         } else {
             canvas.eval_best_color(&spans)
@@ -3009,7 +4486,10 @@ fn refine_top_candidate(
     }
     best.k = best_k;
     best.is_highlight = init.is_highlight;
-    spans.compute(&best, canvas.w, canvas.h, canvas.unit);
+    best.protected = init.protected;
+    best.is_outline_base = init.is_outline_base;
+    best.is_face_base = init.is_face_base;
+    canvas.compute_canvas(&mut spans, &best);
     if canvas.exceeds_transparent_spill(&spans, i32::MAX) {
         return (best, f64::NEG_INFINITY, f64::NEG_INFINITY);
     }
@@ -3027,7 +4507,7 @@ fn optimize_pair_occlude(
     }
     let mut sp_a = ScanSpans::new(canvas.h);
     let mut sp_b = ScanSpans::new(canvas.h);
-    sp_a.compute(&init_a, canvas.w, canvas.h, canvas.unit);
+    canvas.compute_canvas(&mut sp_a, &init_a);
     if sp_a.is_multi {
         return None;
     }
@@ -3048,8 +4528,8 @@ fn optimize_pair_occlude(
         if ca.k == cb.k {
             return f64::NEG_INFINITY;
         }
-        sa.compute(ca, canvas.w, canvas.h, canvas.unit);
-        sb.compute(cb, canvas.w, canvas.h, canvas.unit);
+        canvas.compute_canvas(sa, ca);
+        canvas.compute_canvas(sb, cb);
         let mut gain = 0.0f64;
         let la = &canvas.loss[ca.k];
         let lb = &canvas.loss[cb.k];
@@ -3188,8 +4668,8 @@ fn optimize_explicit_pair_occlude(
         if ca.k == cb.k {
             return f64::NEG_INFINITY;
         }
-        sa.compute(ca, canvas.w, canvas.h, canvas.unit);
-        sb.compute(cb, canvas.w, canvas.h, canvas.unit);
+        canvas.compute_canvas(sa, ca);
+        canvas.compute_canvas(sb, cb);
         let mut gain = 0.0f64;
         let la = &canvas.loss[ca.k];
         let lb = &canvas.loss[cb.k];
@@ -3321,11 +4801,11 @@ fn generate_ridge_pair_seeds(
     let mut body_high: Vec<(f64, usize)> = Vec::new();
     for &i in &canvas.ridge_indices {
         let e = canvas.err[i];
-        if e <= 16.0 || canvas.orig_labels[i] >= NUM_PALETTE as u8 {
+        if e <= 16.0 * canvas.pix_weights[i].max(1.0) || canvas.orig_labels[i] >= NUM_PALETTE as u8 {
             continue;
         }
-        let cx = ((i % canvas.w) as f64 + 0.5) * canvas.unit;
-        let cy = ((i / canvas.w) as f64 + 0.5) * canvas.unit;
+        let cx = ((i % canvas.w) as f64 + 0.5) * canvas.unit + canvas.ox;
+        let cy = ((i / canvas.w) as f64 + 0.5) * canvas.unit + canvas.oy;
         let in_lower_face = face_box_1280.map_or(false, |[x0, y0, x1, y1]| {
             cx >= x0 && cx <= x1 && cy >= y0 && cy <= (y1 + 20.0)
         });
@@ -3356,8 +4836,8 @@ fn generate_ridge_pair_seeds(
         let f_off = rng.next_usize(f_cap.min(4).max(1));
         for step_idx in 0..f_cap {
             let (_, idx) = face_high[(f_off + step_idx) % f_cap];
-            let cx = ((idx % canvas.w) as f64 + 0.5) * canvas.unit;
-            let cy = ((idx / canvas.w) as f64 + 0.5) * canvas.unit;
+            let cx = ((idx % canvas.w) as f64 + 0.5) * canvas.unit + canvas.ox;
+            let cy = ((idx / canvas.w) as f64 + 0.5) * canvas.unit + canvas.oy;
             if selected
                 .iter()
                 .any(|&(px, py, _): &(f64, f64, usize)| (px - cx).hypot(py - cy) < 10.0)
@@ -3375,8 +4855,8 @@ fn generate_ridge_pair_seeds(
         let b_off = rng.next_usize(b_cap.min(6).max(1));
         for step_idx in 0..b_cap {
             let (_, idx) = body_high[(b_off + step_idx) % b_cap];
-            let cx = ((idx % canvas.w) as f64 + 0.5) * canvas.unit;
-            let cy = ((idx / canvas.w) as f64 + 0.5) * canvas.unit;
+            let cx = ((idx % canvas.w) as f64 + 0.5) * canvas.unit + canvas.ox;
+            let cy = ((idx / canvas.w) as f64 + 0.5) * canvas.unit + canvas.oy;
             if selected
                 .iter()
                 .any(|&(px, py, _): &(f64, f64, usize)| (px - cx).hypot(py - cy) < 14.0)
@@ -3390,14 +4870,80 @@ fn generate_ridge_pair_seeds(
         }
     }
 
-    let mut pairs = Vec::with_capacity(selected.len() * 2);
+    let mut pairs = Vec::with_capacity(selected.len() * 2 + 8);
+    // 发际边界优先强化 4 栗褐 / 11 藏蓝 Paired Carve 细发丝，彻底隔离白发与白肌
+    if !canvas.hair_skin_ridge_indices.is_empty() {
+        let mut hs_high: Vec<(f64, usize)> = canvas
+            .hair_skin_ridge_indices
+            .iter()
+            .filter_map(|&idx| {
+                let e = canvas.err[idx];
+                if e > 12.0 * canvas.pix_weights[idx].max(1.0) {
+                    Some((e, idx))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        hs_high.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut hs_picked: Vec<(f64, f64)> = Vec::new();
+        for (_, idx) in hs_high.into_iter().take(24) {
+            let cx = ((idx % canvas.w) as f64 + 0.5) * canvas.unit + canvas.ox;
+            let cy = ((idx / canvas.w) as f64 + 0.5) * canvas.unit + canvas.oy;
+            if hs_picked.iter().any(|&(px, py)| (px - cx).hypot(py - cy) < 12.0) {
+                continue;
+            }
+            hs_picked.push((cx, cy));
+            let [nx, ny] = canvas.ridge_normals[idx];
+            let rot_tang = (ny.atan2(nx).to_degrees() + 90.0).round() as i32;
+            let k_sep = if canvas.loss[4][idx] <= canvas.loss[11][idx] { 4 } else { 11 };
+            for &sgn in &[1.0f64, -1.0f64] {
+                let sx = ((cx - canvas.ox + 7.5 * sgn * nx) / canvas.unit).round() as isize;
+                let sy = ((cy - canvas.oy + 7.5 * sgn * ny) / canvas.unit).round() as isize;
+                if sx < 0 || sx >= canvas.w as isize || sy < 0 || sy >= canvas.h as isize {
+                    continue;
+                }
+                let ni = (sy as usize) * canvas.w + (sx as usize);
+                if !canvas.visible[ni] {
+                    continue;
+                }
+                let k_cover = canvas.orig_labels[ni] as usize;
+                if k_cover >= NUM_PALETTE || k_cover == k_sep {
+                    continue;
+                }
+                let a = legalize_1280(
+                    SHAPE_ELLIPSE,
+                    k_sep,
+                    cx + 2.0 * sgn * nx,
+                    cy + 2.0 * sgn * ny,
+                    32.0,
+                    MIN_SIZE,
+                    rot_tang,
+                );
+                let b = legalize_1280(
+                    SHAPE_ELLIPSE,
+                    k_cover,
+                    cx + 6.5 * sgn * nx,
+                    cy + 6.5 * sgn * ny,
+                    36.0,
+                    12.0,
+                    rot_tang,
+                );
+                pairs.push((a, b));
+            }
+            if hs_picked.len() >= 3 {
+                break;
+            }
+        }
+    }
+
     for (cx, cy, idx) in selected {
         let k_ridge = canvas.orig_labels[idx] as usize;
         let [nx, ny] = canvas.ridge_normals[idx];
         let rot_tang = (ny.atan2(nx).to_degrees() + 90.0).round() as i32;
         for &sgn in &[1.0f64, -1.0f64] {
-            let sx = ((cx + 8.0 * sgn * nx) / canvas.unit).round() as isize;
-            let sy = ((cy + 8.0 * sgn * ny) / canvas.unit).round() as isize;
+            let sx = ((cx - canvas.ox + 8.0 * sgn * nx) / canvas.unit).round() as isize;
+            let sy = ((cy - canvas.oy + 8.0 * sgn * ny) / canvas.unit).round() as isize;
             if sx < 0 || sx >= canvas.w as isize || sy < 0 || sy >= canvas.h as isize {
                 continue;
             }
@@ -3413,13 +4959,32 @@ fn generate_ridge_pair_seeds(
                 let a = legalize_1280(
                     SHAPE_ELLIPSE,
                     k_ridge,
+                    cx + 3.6 * sgn * nx,
+                    cy + 3.6 * sgn * ny,
+                    len,
+                    MIN_SIZE,
+                    rot_tang,
+                );
+                let b = legalize_1280(
+                    SHAPE_ELLIPSE,
+                    k_cover,
+                    cx + 5.2 * sgn * nx,
+                    cy + 5.2 * sgn * ny,
+                    len + 2.0,
+                    MIN_SIZE,
+                    rot_tang,
+                );
+                pairs.push((a, b));
+                let a2 = legalize_1280(
+                    SHAPE_ELLIPSE,
+                    k_ridge,
                     cx + 2.5 * sgn * nx,
                     cy + 2.5 * sgn * ny,
                     len,
                     MIN_SIZE,
                     rot_tang,
                 );
-                let b = legalize_1280(
+                let b2 = legalize_1280(
                     SHAPE_ELLIPSE,
                     k_cover,
                     cx + 6.5 * sgn * nx,
@@ -3428,7 +4993,7 @@ fn generate_ridge_pair_seeds(
                     12.0,
                     rot_tang,
                 );
-                pairs.push((a, b));
+                pairs.push((a2, b2));
             }
         }
     }
@@ -3440,12 +5005,22 @@ fn generate_candidate_pool(
     struct_seeds: &[SmoothStep],
     face_seeds: &[SmoothStep],
     face_box_1280: Option<[f64; 4]>,
+    verified_eye_boxes: &[[f64; 4]],
+    mouth_box_1280: Option<[f64; 4]>,
     step_num: usize,
     rng: &mut Lcg32,
     mode: SolverMode,
     pool_size: usize,
 ) -> Vec<SmoothStep> {
     let mut pool = Vec::with_capacity(pool_size + 64);
+    let clean_step = |mut st: SmoothStep| -> SmoothStep {
+        if st.shape_id == SHAPE_RECT
+            && step_overlaps_face_or_eyes(&st, face_box_1280, verified_eye_boxes, mouth_box_1280)
+        {
+            st.shape_id = SHAPE_ELLIPSE;
+        }
+        st
+    };
 
     // 1. err^0.87 高误差分布采样
     let mut cdf = Vec::with_capacity(canvas.n);
@@ -3497,17 +5072,19 @@ fn generate_candidate_pool(
     let inject_n = struct_seeds.len().min(pool_size / 5);
     for _ in 0..inject_n {
         let base = struct_seeds[rng.next_usize(struct_seeds.len())];
-        let gx = (base.cx / canvas.unit).clamp(0.0, (canvas.w - 1) as f64) as usize;
-        let gy = (base.cy / canvas.unit).clamp(0.0, (canvas.h - 1) as f64) as usize;
-        if canvas.err[gy * canvas.w + gx] > 6.0 || rng.next_f64() < 0.35 {
-            pool.push(base);
+        let gx = ((base.cx - canvas.ox) / canvas.unit).clamp(0.0, (canvas.w - 1) as f64) as usize;
+        let gy = ((base.cy - canvas.oy) / canvas.unit).clamp(0.0, (canvas.h - 1) as f64) as usize;
+        if canvas.err[gy * canvas.w + gx] > 6.0 * canvas.pix_weights[gy * canvas.w + gx].max(1.0)
+            || rng.next_f64() < 0.35
+        {
+            pool.push(clean_step(base));
         }
     }
 
     // 脸底打好后 (step >= 6) 注入无特权实测五官/高光/腮红候选种子（严格凭全局画布净增益竞争！）
     if step_num >= 6 {
         for &fs in face_seeds {
-            pool.push(fs);
+            pool.push(clean_step(fs));
         }
     }
 
@@ -3520,8 +5097,8 @@ fn generate_candidate_pool(
         let idx = sample_idx(rng);
         let gx = idx % canvas.w;
         let gy = idx / canvas.w;
-        let cx = (gx as f64 + 0.5) * canvas.unit;
-        let cy = (gy as f64 + 0.5) * canvas.unit;
+        let cx = (gx as f64 + 0.5) * canvas.unit + canvas.ox;
+        let cy = (gy as f64 + 0.5) * canvas.unit + canvas.oy;
 
         let el = if gx > 0 { canvas.err[idx - 1] } else { canvas.err[idx] };
         let er = if gx + 1 < canvas.w { canvas.err[idx + 1] } else { canvas.err[idx] };
@@ -3553,8 +5130,8 @@ fn generate_candidate_pool(
             }
             let bw = ((x1 - x0 + 1) as f64 * canvas.unit).max(MIN_SIZE);
             let bh = ((y1 - y0 + 1) as f64 * canvas.unit).max(MIN_SIZE);
-            let bcx = ((x0 + x1) as f64 * 0.5 + 0.5) * canvas.unit;
-            let bcy = ((y0 + y1) as f64 * 0.5 + 0.5) * canvas.unit;
+            let bcx = ((x0 + x1) as f64 * 0.5 + 0.5) * canvas.unit + canvas.ox;
+            let bcy = ((y0 + y1) as f64 * 0.5 + 0.5) * canvas.unit + canvas.oy;
             let r_sid = rng.next_f64();
             let sid = if r_sid < 0.85 {
                 SHAPE_ELLIPSE
@@ -3563,23 +5140,98 @@ fn generate_candidate_pool(
             } else {
                 SHAPE_PARALLELOGRAM
             };
-            pool.push(legalize_1280(sid, lbl as usize, bcx, bcy, bw, bh, 0));
+            pool.push(clean_step(legalize_1280(sid, lbl as usize, bcx, bcy, bw, bh, 0)));
+        } else if !in_face && roll < 0.30 && canvas.err[idx] > 14.0 {
+            // 四角星凹切 / 交叉瘦椭圆探针：针对正交四臂延伸而对角凹陷的高对比星芒，注入交叉瘦椭圆、45°菱芯与对角凹切椭圆
+            let lbl = canvas.orig_labels[idx];
+            let probe = |dx: isize, dy: isize| -> Option<u8> {
+                let nx = gx as isize + dx;
+                let ny = gy as isize + dy;
+                if nx >= 0 && nx < canvas.w as isize && ny >= 0 && ny < canvas.h as isize {
+                    Some(canvas.orig_labels[(ny as usize) * canvas.w + (nx as usize)])
+                } else {
+                    None
+                }
+            };
+            let arm = (10.0 / canvas.unit).round().max(4.0) as isize;
+            let diag = (6.5 / canvas.unit).round().max(3.0) as isize;
+            let arm_hits = [(arm, 0), (-arm, 0), (0, arm), (0, -arm)]
+                .iter()
+                .filter(|&&(dx, dy)| probe(dx, dy) == Some(lbl))
+                .count();
+            let diag_diff = [(diag, diag), (-diag, diag), (diag, -diag), (-diag, -diag)]
+                .iter()
+                .filter(|&&(dx, dy)| probe(dx, dy).map_or(false, |dl| dl != lbl))
+                .count();
+            if arm_hits >= 2 && diag_diff >= 3 {
+                let span_l = (26.0 + rng.next_f64() * 34.0).clamp(18.0, 74.0);
+                let arm_t = (10.2 + rng.next_f64() * 5.0).clamp(MIN_SIZE, 16.0);
+                pool.push(clean_step(legalize_1280(SHAPE_ELLIPSE, lbl as usize, cx, cy, span_l, arm_t, 0)));
+                pool.push(clean_step(legalize_1280(SHAPE_ELLIPSE, lbl as usize, cx, cy, arm_t, span_l, 0)));
+                let core_sz = (span_l * 0.42).max(MIN_SIZE);
+                pool.push(clean_step(legalize_1280(SHAPE_RECT, lbl as usize, cx, cy, core_sz, core_sz, 45)));
+                let d_off = (span_l * 0.34).max(7.5);
+                let cut_sz = (span_l * 0.48).max(12.0);
+                for &(sx, sy) in &[(-1.0f64, -1.0f64), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                    pool.push(clean_step(legalize_1280(
+                        SHAPE_ELLIPSE,
+                        0,
+                        cx + sx * d_off,
+                        cy + sy * d_off,
+                        cut_sz,
+                        cut_sz,
+                        45,
+                    )));
+                }
+            } else {
+                let s1 = (12.0 + rng.next_f64().powf(1.5) * 44.0).max(MIN_SIZE);
+                let s2 = (10.0 + rng.next_f64() * 14.0).max(MIN_SIZE);
+                pool.push(clean_step(legalize_1280(SHAPE_ELLIPSE, lbl as usize, cx, cy, s1, s2, (rng.next_usize(4) * 45) as i32)));
+            }
         } else if roll < 0.48 && gx_d.hypot(gy_d) > 1.5 {
-            // 沿标签轮廓 / 残差梯度切线方向的窄椭圆
+            // 沿标签轮廓 / 残差梯度切线方向的窄椭圆、10.2px 平行四边形斜发丝与锐尖三角
             let tangent_deg = (90.0 + gy_d.atan2(gx_d).to_degrees()).round() as i32;
-            let len = 14.0 + rng.next_f64().powi(2) * prog_spread.clamp(40.0, 220.0);
-            let thick = 10.0 + rng.next_f64().powi(2) * 32.0;
-            pool.push(legalize_1280(
-                SHAPE_ELLIPSE,
-                0,
-                cx,
-                cy,
-                len,
-                thick,
-                tangent_deg,
-            ));
+            let r_edge = rng.next_f64();
+            if r_edge < 0.72 {
+                let len = 14.0 + rng.next_f64().powi(2) * prog_spread.clamp(40.0, 220.0);
+                let thick = 10.0 + rng.next_f64().powi(2) * 32.0;
+                pool.push(clean_step(legalize_1280(
+                    SHAPE_ELLIPSE,
+                    0,
+                    cx,
+                    cy,
+                    len,
+                    thick,
+                    tangent_deg,
+                )));
+            } else if r_edge < 0.88 {
+                // 10.2px SHAPE_PARALLELOGRAM 斜向锐发丝与阴影斜线
+                let len = 26.0 + rng.next_f64().powi(2) * prog_spread.clamp(48.0, 145.0);
+                pool.push(clean_step(legalize_1280(
+                    SHAPE_PARALLELOGRAM,
+                    0,
+                    cx,
+                    cy,
+                    len,
+                    10.2,
+                    tangent_deg,
+                )));
+            } else {
+                // 旋转窄三角尖刺（发尖 / 锯齿裂边）
+                let len = 24.0 + rng.next_f64().powi(2) * prog_spread.clamp(36.0, 110.0);
+                let thick = 10.2 + rng.next_f64() * 14.0;
+                pool.push(clean_step(legalize_1280(
+                    SHAPE_TRIANGLE,
+                    0,
+                    cx,
+                    cy,
+                    thick,
+                    len,
+                    tangent_deg,
+                )));
+            }
         } else if roll < 0.74 {
-            // 渐进 spread 尺度的平滑基元探索（脸部区 SmoothVector 禁用 SHAPE_RECT）
+            // 渐进 spread 尺度的平滑基元探索（面部/眼眶禁用 SHAPE_RECT）
             let mut sid = shapes_pool[rng.next_usize(shapes_pool.len())];
             if in_face && sid == SHAPE_RECT {
                 sid = SHAPE_ELLIPSE;
@@ -3587,21 +5239,22 @@ fn generate_candidate_pool(
             let s1 = (10.0 + rng.next_f64().powf(1.6) * prog_spread).max(MIN_SIZE);
             let s2 = (10.0 + rng.next_f64().powf(1.6) * (prog_spread * 0.85)).max(MIN_SIZE);
             let rot = rng.next_usize(360) as i32;
-            pool.push(legalize_1280(sid, 0, cx, cy, s1, s2, rot));
+            pool.push(clean_step(legalize_1280(sid, 0, cx, cy, s1, s2, rot)));
         } else {
             // 多尺度广域基元（保证中后期暴露的新大色块/衣领/天空仍可被及时捕获）
             let mut sid = shapes_pool[rng.next_usize(shapes_pool.len())];
             if in_face && sid == SHAPE_RECT {
                 sid = SHAPE_ELLIPSE;
             }
-            let s1 = 10.0 + rng.next_f64().powf(2.2) * 440.0;
-            let s2 = 10.0 + rng.next_f64().powf(2.2) * 360.0;
+            let scale_span = ((canvas.w as f64 * canvas.unit) / CANVAS_W as f64).clamp(0.18, 1.0);
+            let s1 = 10.0 + rng.next_f64().powf(2.2) * (440.0 * scale_span);
+            let s2 = 10.0 + rng.next_f64().powf(2.2) * (360.0 * scale_span);
             let rot = if rng.next_f64() < 0.25 {
                 ((rng.next_usize(8) * 45) as i32).rem_euclid(360)
             } else {
                 rng.next_usize(360) as i32
             };
-            pool.push(legalize_1280(sid, 0, cx, cy, s1, s2, rot));
+            pool.push(clean_step(legalize_1280(sid, 0, cx, cy, s1, s2, rot)));
         }
     }
 
@@ -3616,6 +5269,8 @@ fn macro_completeness_under_sweep(
     budget_left: usize,
     mode: SolverMode,
     face_box_1280: Option<[f64; 4]>,
+    verified_eye_boxes: &[[f64; 4]],
+    mouth_box_1280: Option<[f64; 4]>,
 ) -> usize {
     if budget_left == 0 {
         return 0;
@@ -3694,9 +5349,23 @@ fn macro_completeness_under_sweep(
             .map(|(k, _)| k)
             .unwrap_or(17);
         let rot = (theta.to_degrees().round() as i32).rem_euclid(360);
-        let bcx = mx * canvas.unit;
-        let bcy = my * canvas.unit;
-        let in_face = mode == SolverMode::SmoothVector && point_in_box(bcx, bcy, face_box_1280);
+        let bcx = mx * canvas.unit + canvas.ox;
+        let bcy = my * canvas.unit + canvas.oy;
+        let probe_rect = legalize_1280(
+            SHAPE_RECT,
+            best_k,
+            bcx,
+            bcy,
+            maj * canvas.unit,
+            min_ax * canvas.unit,
+            rot,
+        );
+        let in_face = step_overlaps_face_or_eyes(
+            &probe_rect,
+            face_box_1280,
+            verified_eye_boxes,
+            mouth_box_1280,
+        );
         let sids: &[i32] = if in_face {
             &[SHAPE_ELLIPSE, SHAPE_HEXAGON, SHAPE_TRIANGLE]
         } else {
@@ -3736,7 +5405,7 @@ fn macro_completeness_under_sweep(
             continue;
         }
         // 在所有插层位置 pos <= steps.len() 强制校验 !visible[i] 透明溢出与非破坏净收益
-        spans.compute(&refined, canvas.w, canvas.h, canvas.unit);
+        canvas.compute_canvas(&mut spans, &refined);
         let (good_v, bad_v) = canvas.eval_non_destructive_guard_at(&spans, refined.k, pos as i32);
         if bad_v > 0.20 * good_v {
             continue;
@@ -3749,14 +5418,42 @@ fn macro_completeness_under_sweep(
 }
 
 /// 各向异性 MRF 边缘光滑逆序剥离精修 (`tidy_contours`)。
+#[allow(clippy::too_many_arguments)]
 fn tidy_contours(
     orig_grid: &WorkingImage,
     canvas: &SmoothCanvas,
     steps: &mut Vec<SmoothStep>,
     passes: usize,
     has_locked_bg: bool,
+    face_box_1280: Option<[f64; 4]>,
+    verified_eye_boxes: &[[f64; 4]],
+    mouth_box_1280: Option<[f64; 4]>,
 ) {
-    if steps.len() <= 1 || passes == 0 {
+    let start_idx = if has_locked_bg { 1 } else { 0 };
+    tidy_contours_range(
+        orig_grid,
+        canvas,
+        steps,
+        passes,
+        start_idx,
+        face_box_1280,
+        verified_eye_boxes,
+        mouth_box_1280,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tidy_contours_range(
+    orig_grid: &WorkingImage,
+    canvas: &SmoothCanvas,
+    steps: &mut Vec<SmoothStep>,
+    passes: usize,
+    start_idx: usize,
+    face_box_1280: Option<[f64; 4]>,
+    verified_eye_boxes: &[[f64; 4]],
+    mouth_box_1280: Option<[f64; 4]>,
+) {
+    if steps.len() <= start_idx.max(1) || passes == 0 {
         return;
     }
     let w = canvas.w;
@@ -3843,31 +5540,34 @@ fn tidy_contours(
     let mut prior_stamp = vec![0i32; n];
     let mut prior_tok = 0i32;
 
-    let start_idx = if has_locked_bg { 1 } else { 0 };
+    let inv_u = 1.0 / canvas.unit;
+    let update_cached = |st: &SmoothStep, sp: &mut ScanSpans, bb: &mut [usize; 4]| {
+        canvas.compute_canvas(sp, st);
+        if st.full_bg {
+            *bb = [0, 0, w, h];
+        } else {
+            let rad_px = (0.5 * st.w.hypot(st.h) * inv_u).ceil() as usize + 2;
+            let cx_g = ((st.cx - canvas.ox) * inv_u).floor().clamp(0.0, w as f64) as usize;
+            *bb = [
+                cx_g.saturating_sub(rad_px),
+                sp.lo,
+                (cx_g + rad_px).min(w),
+                sp.hi,
+            ];
+        }
+    };
+
+    // 预计算每层静态跨度与局部 bbox，后续仅增量更新发生变更的图层
+    let mut cached_spans: Vec<ScanSpans> = vec![ScanSpans::new(h); steps.len()];
+    let mut cached_bbox: Vec<[usize; 4]> = vec![[0, 0, 0, 0]; steps.len()];
+    for (k_idx, st) in steps.iter().enumerate() {
+        update_cached(st, &mut cached_spans[k_idx], &mut cached_bbox[k_idx]);
+    }
 
     for _pass in 0..passes {
         front.fill(-1);
         let mut drop_flags = vec![false; steps.len()];
-        let inv_u = 1.0 / canvas.unit;
-
-        // 预计算每层在本 pass 的静态跨度（避免内层 O(N^2) 重复 rasterize）
-        let mut cached_spans: Vec<ScanSpans> = vec![ScanSpans::new(h); steps.len()];
-        let mut cached_bbox: Vec<[usize; 4]> = vec![[0, 0, 0, 0]; steps.len()];
-        for (k_idx, st) in steps.iter().enumerate() {
-            cached_spans[k_idx].compute(st, w, h, canvas.unit);
-            if st.full_bg {
-                cached_bbox[k_idx] = [0, 0, w, h];
-            } else {
-                let rad_px = (0.5 * st.w.hypot(st.h) * inv_u).ceil() as usize + 2;
-                let cx_g = (st.cx * inv_u) as usize;
-                cached_bbox[k_idx] = [
-                    cx_g.saturating_sub(rad_px),
-                    cached_spans[k_idx].lo,
-                    (cx_g + rad_px).min(w),
-                    cached_spans[k_idx].hi,
-                ];
-            }
-        }
+        let mut any_changed = false;
 
         for j in (start_idx..steps.len()).rev() {
             let cur = steps[j];
@@ -3882,7 +5582,7 @@ fn tidy_contours(
             if pad_y1 <= pad_y0 || pad_x1 <= pad_x0 {
                 continue;
             }
-            if cur.protected {
+            if cur.protected || cur.is_outline_base {
                 let fk = cur.k as i16;
                 cached_spans[j].for_each_row(|y, l, r| {
                     let row = y * w;
@@ -3957,7 +5657,7 @@ fn tidy_contours(
                 token += 1;
                 let tok = token;
                 let ink = cand.k;
-                spans.compute(cand, w, h, canvas.unit);
+                canvas.compute_canvas(&mut spans, cand);
                 let mut score = 0.0f64;
 
                 let prepare_px = |i: usize,
@@ -4081,7 +5781,111 @@ fn tidy_contours(
             };
 
             let mut best = cur;
+            if best.shape_id == SHAPE_RECT
+                && step_overlaps_face_or_eyes(
+                    &best,
+                    face_box_1280,
+                    verified_eye_boxes,
+                    mouth_box_1280,
+                )
+            {
+                best.shape_id = SHAPE_ELLIPSE;
+            }
             let mut best_sc = eval_mrf(&best);
+
+            // 禁止非保护层在 tidy_contours 扩边时新增吞噬下方 protected 五官/高光/嘴层像素
+            let mut prot_below_pts: Vec<usize> = Vec::new();
+            let mut base_prot_hits = 0usize;
+            if !cur.is_face_base {
+                let mut prot_seen = vec![false; (pad_x1 - pad_x0) * (pad_y1 - pad_y0)];
+                let pw_loc = pad_x1 - pad_x0;
+                for p_idx in 0..j {
+                    let ps = &steps[p_idx];
+                    if !ps.protected || ps.is_outline_base || ps.is_face_base {
+                        continue;
+                    }
+                    let [px0, py0, px1, py1] = cached_bbox[p_idx];
+                    if px1 <= pad_x0 || px0 >= pad_x1 || py1 <= pad_y0 || py0 >= pad_y1 {
+                        continue;
+                    }
+                    cached_spans[p_idx].for_each_row(|y, l, r| {
+                        if y < pad_y0 || y >= pad_y1 {
+                            return;
+                        }
+                        let cl = l.max(pad_x0);
+                        let cr = r.min(pad_x1);
+                        if cr > cl {
+                            let row = y * w;
+                            let prow = (y - pad_y0) * pw_loc;
+                            for x in cl..cr {
+                                let gi = row + x;
+                                if front[gi] < 0 {
+                                    let li = prow + (x - pad_x0);
+                                    if !prot_seen[li] {
+                                        prot_seen[li] = true;
+                                        prot_below_pts.push(gi);
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+                if !prot_below_pts.is_empty() {
+                    let mut sp_base = ScanSpans::new(h);
+                    canvas.compute_canvas(&mut sp_base, &best);
+                    for &gi in &prot_below_pts {
+                        let gx = (gi % w) as i32;
+                        let gy = gi / w;
+                        let inside = if !sp_base.is_multi {
+                            gy >= sp_base.lo && gy < sp_base.hi && gx >= sp_base.l[gy] && gx < sp_base.r[gy]
+                        } else {
+                            sp_base.multi.iter().any(|&(ry, rl, rr)| ry == gy && gx >= rl && gx < rr)
+                        };
+                        if inside {
+                            base_prot_hits += 1;
+                        }
+                    }
+                }
+            }
+
+            let cur_valid_cand = |cand: &SmoothStep| -> bool {
+                if cand.shape_id == SHAPE_RECT
+                    && step_overlaps_face_or_eyes(
+                        cand,
+                        face_box_1280,
+                        verified_eye_boxes,
+                        mouth_box_1280,
+                    )
+                {
+                    return false;
+                }
+                if !canvas.has_keep_bg || !prot_below_pts.is_empty() {
+                    let mut sp_chk = ScanSpans::new(h);
+                    canvas.compute_canvas(&mut sp_chk, cand);
+                    if !canvas.has_keep_bg && canvas.exceeds_transparent_spill(&sp_chk, i32::MAX) {
+                        return false;
+                    }
+                    if !prot_below_pts.is_empty() {
+                        let mut hits = 0usize;
+                        for &gi in &prot_below_pts {
+                            let gx = (gi % w) as i32;
+                            let gy = gi / w;
+                            let inside = if !sp_chk.is_multi {
+                                gy >= sp_chk.lo && gy < sp_chk.hi && gx >= sp_chk.l[gy] && gx < sp_chk.r[gy]
+                            } else {
+                                sp_chk.multi.iter().any(|&(ry, rl, rr)| ry == gy && gx >= rl && gx < rr)
+                            };
+                            if inside {
+                                hits += 1;
+                                if hits > base_prot_hits {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+                true
+            };
 
             for &d in &[8.0, 3.0, 1.0] {
                 for &(dcx, dcy, dw, dh) in &[
@@ -4104,6 +5908,12 @@ fn tidy_contours(
                         best.rot,
                     );
                     cand.is_highlight = cur.is_highlight;
+                    cand.protected = cur.protected;
+                    cand.is_outline_base = cur.is_outline_base;
+                    cand.is_face_base = cur.is_face_base;
+                    if !cur_valid_cand(&cand) {
+                        continue;
+                    }
                     let sc = eval_mrf(&cand);
                     if sc > best_sc + 1e-3 {
                         best_sc = sc;
@@ -4123,6 +5933,12 @@ fn tidy_contours(
                         best.rot + sgn * dr,
                     );
                     cand.is_highlight = cur.is_highlight;
+                    cand.protected = cur.protected;
+                    cand.is_outline_base = cur.is_outline_base;
+                    cand.is_face_base = cur.is_face_base;
+                    if !cur_valid_cand(&cand) {
+                        continue;
+                    }
                     let sc = eval_mrf(&cand);
                     if sc > best_sc + 1e-3 {
                         best_sc = sc;
@@ -4131,9 +5947,72 @@ fn tidy_contours(
                 }
             }
 
-            // 仅剔除完全无效/负收益的死层 (`pure_data_gain <= 10.0`)，绝不误删真实细节发丝/条纹/高亮
-            spans.compute(&best, w, h, canvas.unit);
+            // 曲率连贯微调：窄弧沿切向滑动与宽高协同光滑，及小方块转光滑椭圆测试
+            if matches!(best.shape_id, SHAPE_ELLIPSE | SHAPE_PARALLELOGRAM)
+                || best.w.max(best.h) >= best.w.min(best.h) * 2.0
+            {
+                let rad_t = (best.rot as f64).to_radians();
+                let (tx, ty) = if best.w >= best.h {
+                    (rad_t.cos(), rad_t.sin())
+                } else {
+                    (-rad_t.sin(), rad_t.cos())
+                };
+                for &(dcx, dcy, dw, dh) in &[
+                    (tx * 2.0, ty * 2.0, 0.0, 0.0),
+                    (-tx * 2.0, -ty * 2.0, 0.0, 0.0),
+                    (0.0, 0.0, 2.0, -1.0),
+                    (0.0, 0.0, -2.0, 1.0),
+                ] {
+                    let mut cand = legalize_1280(
+                        best.shape_id,
+                        best.k,
+                        best.cx + dcx,
+                        best.cy + dcy,
+                        best.w + dw,
+                        best.h + dh,
+                        best.rot,
+                    );
+                    cand.is_highlight = cur.is_highlight;
+                    cand.protected = cur.protected;
+                    cand.is_outline_base = cur.is_outline_base;
+                    cand.is_face_base = cur.is_face_base;
+                    if !cur_valid_cand(&cand) {
+                        continue;
+                    }
+                    let sc = eval_mrf(&cand);
+                    if sc > best_sc + 1e-3 {
+                        best_sc = sc;
+                        best = cand;
+                    }
+                }
+            } else if best.shape_id == SHAPE_RECT && best.w * best.h <= 1200.0 {
+                let mut cand = legalize_1280(
+                    SHAPE_ELLIPSE,
+                    best.k,
+                    best.cx,
+                    best.cy,
+                    best.w,
+                    best.h,
+                    best.rot,
+                );
+                cand.is_highlight = cur.is_highlight;
+                cand.protected = cur.protected;
+                cand.is_outline_base = cur.is_outline_base;
+                cand.is_face_base = cur.is_face_base;
+                if cur_valid_cand(&cand) {
+                    let sc = eval_mrf(&cand);
+                    if sc > best_sc + 1e-2 {
+                        best_sc = sc;
+                        best = cand;
+                    }
+                }
+            }
+
+            // 仅剔除完全无效/负收益的死层与孤立毛刺砖块，绝不误删真实细节发丝/条纹/高亮或独立 FaceBase
+            canvas.compute_canvas(&mut spans, &best);
             let mut pure_data_gain = 0.0f64;
+            let mut wt_sum = 0.0f64;
+            let mut wt_cnt = 0usize;
             let lk_best = &canvas.loss[best.k];
             spans.for_each_row(|y, l, r| {
                 let row = y * w;
@@ -4147,17 +6026,50 @@ fn tidy_contours(
                             canvas.loss[bef][i]
                         };
                         pure_data_gain += c_bef - lk_best[i];
+                        wt_sum += canvas.pix_weights[i];
+                        wt_cnt += 1;
                     }
                 }
             });
+            let mean_wt = if wt_cnt > 0 {
+                (wt_sum / wt_cnt as f64).max(1.0)
+            } else {
+                1.0
+            };
+            let norm_gain = pure_data_gain / mean_wt;
+            let norm_sc = best_sc / mean_wt;
 
-            if pure_data_gain <= 4.0 && steps.len() > 2 {
+            let is_isolated_burr = !cur.is_highlight
+                && !cur.is_face_base
+                && !cur.protected
+                && ((best.w * best.h <= 420.0 && norm_gain <= 18.0)
+                    || (best.shape_id == SHAPE_RECT
+                        && best.w.max(best.h) <= 28.0
+                        && norm_sc <= 6.0
+                        && norm_gain <= 28.0));
+
+            if !cur.is_face_base && !cur.protected && (norm_gain <= 4.0 || is_isolated_burr) && steps.len() > 2 {
                 drop_flags[j] = true;
+                any_changed = true;
             } else {
                 best.is_highlight = cur.is_highlight;
-                steps[j] = best;
+                best.protected = cur.protected;
+                best.is_outline_base = cur.is_outline_base;
+                best.is_face_base = cur.is_face_base;
+                let changed = (best.cx - cur.cx).abs() > 1e-4
+                    || (best.cy - cur.cy).abs() > 1e-4
+                    || (best.w - cur.w).abs() > 1e-4
+                    || (best.h - cur.h).abs() > 1e-4
+                    || best.rot != cur.rot
+                    || best.k != cur.k
+                    || best.shape_id != cur.shape_id;
+                if changed {
+                    any_changed = true;
+                    steps[j] = best;
+                    update_cached(&best, &mut cached_spans[j], &mut cached_bbox[j]);
+                }
                 let fk = best.k as i16;
-                spans.for_each_row(|y, l, r| {
+                cached_spans[j].for_each_row(|y, l, r| {
                     let row = y * w;
                     for x in l..r {
                         if front[row + x] < 0 {
@@ -4170,16 +6082,134 @@ fn tidy_contours(
 
         if drop_flags.iter().any(|&f| f) {
             let mut next_steps = Vec::with_capacity(steps.len());
-            for (i, st) in steps.iter().enumerate() {
+            let mut next_spans = Vec::with_capacity(steps.len());
+            let mut next_bbox = Vec::with_capacity(steps.len());
+            for (i, ((st, sp), bb)) in steps
+                .iter()
+                .zip(cached_spans.into_iter())
+                .zip(cached_bbox.into_iter())
+                .enumerate()
+            {
                 if !drop_flags[i] {
                     next_steps.push(*st);
+                    next_spans.push(sp);
+                    next_bbox.push(bb);
                 }
             }
             if !next_steps.is_empty() {
                 *steps = next_steps;
+                cached_spans = next_spans;
+                cached_bbox = next_bbox;
+            } else {
+                break;
+            }
+        }
+        if !any_changed {
+            break;
+        }
+    }
+}
+
+/// 为白发/浅桃白肌角色显式提取覆盖额头+双颊+下巴的独立光滑 `FaceBase` 椭圆基底，
+/// 确保人脸不与大白发椭圆或白底粘连，供 `fit_tones_color_stack` 与软腮红准确承载。
+fn extract_face_base_seed(
+    orig_1280: &RgbaImage,
+    fg_mask_1280: &[u8],
+    draft: Option<&CelDraft>,
+    face_box_1280: Option<[f64; 4]>,
+) -> Option<SmoothStep> {
+    let [fx0, fy0, fx1, fy1] = face_box_1280?;
+    let cw = CANVAS_W as usize;
+    let ch = CANVAS_H as usize;
+    let fw = (fx1 - fx0).max(20.0);
+    let fh = (fy1 - fy0).max(20.0);
+    let x0 = (fx0 - fw * 0.10).floor().clamp(0.0, cw as f64) as usize;
+    let x1 = (fx1 + fw * 0.10).ceil().clamp(0.0, cw as f64) as usize;
+    let y0 = (fy0 - fh * 0.16).floor().clamp(0.0, ch as f64) as usize;
+    let y1 = (fy1 + fh * 0.10).ceil().clamp(0.0, ch as f64) as usize;
+    if x1 <= x0 + 16 || y1 <= y0 + 16 {
+        return None;
+    }
+
+    let raw = orig_1280.as_raw();
+    let mut sx = 0.0f64;
+    let mut sy = 0.0f64;
+    let mut sxx = 0.0f64;
+    let mut syy = 0.0f64;
+    let mut sxy = 0.0f64;
+    let mut sr = 0.0f64;
+    let mut sg = 0.0f64;
+    let mut sb = 0.0f64;
+    let mut cnt = 0usize;
+
+    for py in (y0..y1).step_by(2) {
+        for px in (x0..x1).step_by(2) {
+            let idx = py * cw + px;
+            if fg_mask_1280[idx] < 128 {
+                continue;
+            }
+            let mut is_skin_px = false;
+            if let Some(d) = draft {
+                if let Some(reg) = d
+                    .label_map
+                    .get(idx)
+                    .and_then(|&rid| if rid >= 0 { d.regions.get(rid as usize) } else { None })
+                {
+                    if matches!(reg.slot, ColorSlot::Skin | ColorSlot::SkinShadow) {
+                        is_skin_px = true;
+                    }
+                }
+            }
+            let o = idx * 4;
+            let r = raw[o] as f64;
+            let g = raw[o + 1] as f64;
+            let b = raw[o + 2] as f64;
+            let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            // 原图暖肤/浅桃肤补充判断（包含额头、眉间、双颊与下巴，屏蔽暗发丝/瞳孔）
+            let orig_skin = lum >= 165.0 && r >= g - 2.0 && r - b >= 4.0 && (r - g) <= 68.0;
+            if (is_skin_px && lum >= 145.0) || orig_skin {
+                let x = px as f64 + 0.5;
+                let y = py as f64 + 0.5;
+                sx += x;
+                sy += y;
+                sxx += x * x;
+                syy += y * y;
+                sxy += x * y;
+                sr += r;
+                sg += g;
+                sb += b;
+                cnt += 1;
             }
         }
     }
+    if cnt < 220 {
+        return None;
+    }
+
+    let nf = cnt as f64;
+    let mx = sx / nf;
+    let my = sy / nf;
+    let cxx = sxx / nf - mx * mx;
+    let cyy = syy / nf - my * my;
+    let cxy = sxy / nf - mx * my;
+    let theta = 0.5 * (2.0 * cxy).atan2(cxx - cyy);
+    let spread = (cxx - cyy).hypot(2.0 * cxy);
+    let maj = (8.4 * (cxx + cyy + spread)).max(1600.0).sqrt().clamp(48.0, fw * 1.24);
+    let min_ax = (8.4 * (cxx + cyy - spread).max(900.0)).sqrt().clamp(44.0, fh * 1.24);
+    let rot = (theta.to_degrees().round() as i32).rem_euclid(360);
+    let mr = sr / nf;
+    let mg = sg / nf;
+    let mb = sb / nf;
+    let mean_lum = 0.299 * mr + 0.587 * mg + 0.114 * mb;
+    // 对高明度浅桃白肌角色默认首选 17 象牙白作为纯净 FaceBase，便于后期同形混色叠出 17 + 0(18..32)
+    let k = if mean_lum >= 202.0 && (mr - mb) <= 44.0 {
+        17
+    } else {
+        nearest_palette_rgb(mr, mg, mb)
+    };
+    let mut fb = legalize_1280(SHAPE_ELLIPSE, k, mx, my, maj, min_ax, rot);
+    fb.is_face_base = true;
+    Some(fb)
 }
 
 /// 统一主入口：`smooth_engine` 核心矢量分解与 MRF 光滑拟合求解器。
@@ -4209,14 +6239,22 @@ pub fn solve_smooth_engine(
     let verified_mouth_count = pf_res.verified_mouth_count;
     let face_box_1280 = pf_res.face_box_1280;
     let verified_eye_boxes = pf_res.verified_eye_boxes;
+    let mouth_box_1280 = draft
+        .and_then(|d| d.face.as_ref())
+        .and_then(|f| f.mouth_box)
+        .map(|[x0, y0, x1, y1]| [x0 as f64, y0 as f64, x1 as f64, y1 as f64]);
 
     let (hybrid_1280, alpha_1280) = build_hybrid_1280(orig_1280, draft, &verified_eye_boxes);
     let st = simplify_structure(&hybrid_1280, &fg_mask_1280, cfg.bg_mode);
-    let (mut struct_seeds, accents_on_top) = extract_structure_seeds(&st);
+    let (mut struct_seeds, accents_on_top, outline_pairs) =
+        extract_structure_seeds(&st, face_box_1280, &verified_eye_boxes, mouth_box_1280);
+    struct_seeds.sort_by(|a, b| (b.w * b.h).total_cmp(&(a.w * a.h)));
+    let face_base_seed = extract_face_base_seed(orig_1280, &fg_mask_1280, draft, face_box_1280);
+    let is_master = cfg.preset == QualityPreset::Master;
 
-    // 3. 选择拟合网格分辨率（Lean/Artisan: 512×384, Master: 640×480）
+    // 3. 选择拟合网格分辨率（Lean/Artisan: 512×384 算力冻结, Master: 768×576 拉升）
     let (gw, gh) = match cfg.preset {
-        QualityPreset::Master if max_layers >= 40 => (640usize, 480usize),
+        QualityPreset::Master if max_layers >= 40 => (768usize, 576usize),
         _ => (STRUCT_W, STRUCT_H),
     };
     let orig_grid = downsample_orig(orig_1280, &fg_mask_1280, gw, gh, cfg.bg_mode);
@@ -4288,16 +6326,29 @@ pub fn solve_smooth_engine(
             stickers,
             protected_indices: Vec::new(),
             highlight_indices: Vec::new(),
+            outline_indices: Vec::new(),
+            face_base_indices: Vec::new(),
             verified_eye_count: 0,
             verified_mouth_count: 0,
             verified_eye_boxes: Vec::new(),
         };
     }
 
-    // 五官/高光仅作为无特权候选种子融入池中，不强行贴片、不强行加锁；预留细脊 pair_gain 雕刻槽
-    let main_budget = max_layers;
-    let ridge_reserve = if cfg.preset != QualityPreset::Lean
-        && max_layers >= 120
+    // 五官/高光在 Master+face 时留给 1280×960 原生面部精雕通道 (`solve_face_roi_1280`)；否则走全局通道
+    let use_face_roi_1280 = is_master && max_layers >= 160 && face_box_1280.is_some();
+    let roi_face_budget = if use_face_roi_1280 {
+        (max_layers / 6).clamp(52, 68)
+    } else {
+        0usize
+    };
+    let main_budget = max_layers.saturating_sub(roi_face_budget);
+    let ridge_reserve = if cfg.preset == QualityPreset::Master
+        && main_budget >= 120
+        && canvas.ridge_indices.len() >= 20
+    {
+        24usize
+    } else if cfg.preset == QualityPreset::Artisan
+        && main_budget >= 120
         && canvas.ridge_indices.len() >= 20
     {
         20usize
@@ -4308,32 +6359,124 @@ pub fn solve_smooth_engine(
     let pool_size = match cfg.preset {
         QualityPreset::Lean => 128,
         QualityPreset::Artisan => 300,
-        QualityPreset::Master => 720,
+        QualityPreset::Master => 1600,
     };
     let top_k_refine = match cfg.preset {
         QualityPreset::Lean => 2,
         QualityPreset::Artisan => 4,
-        QualityPreset::Master => 10,
+        QualityPreset::Master => 24,
     };
     let pair_stride = match cfg.preset {
         QualityPreset::Lean => 4,
         QualityPreset::Artisan => 3,
-        QualityPreset::Master => 2,
+        QualityPreset::Master => 1,
     };
 
     let mut rng = Lcg32::new(cfg.seed);
     let mut zero_gain_streak = 0usize;
+    let mut no_progress_streak = 0usize;
     let mut sweep1_done = false;
     let mut sweep2_done = false;
+    let mut face_parts_done = use_face_roi_1280;
+    let mut face_marks_done = use_face_roi_1280;
+    let mut outline_pairs_done = false;
+    let mut face_base_done = false;
 
-    let mouth_box_1280 = draft
-        .and_then(|d| d.face.as_ref())
-        .and_then(|f| f.mouth_box)
-        .map(|[x0, y0, x1, y1]| [x0 as f64, y0 as f64, x1 as f64, y1 as f64]);
-    let max_ridge_rounds = if cfg.preset == QualityPreset::Master { 12usize } else { 8usize };
+    let max_ridge_rounds = if cfg.preset == QualityPreset::Master { 24usize } else { 8usize };
+
+    // 实测通过 verify_and_build_eye_parts 的底层眼部结构（睫毛/眼白/虹膜/瞳孔）写入；高光延后至 apply_face_marks 最顶层落盘
+    let apply_face_parts = |canvas: &mut SmoothCanvas, steps: &mut Vec<SmoothStep>, spans: &mut ScanSpans, cap: usize| {
+        if verified_face_parts.is_empty() || verified_eye_count == 0 {
+            return;
+        }
+        for &fp in &verified_face_parts {
+            if fp.is_highlight {
+                continue;
+            }
+            if steps.len() >= cap {
+                break;
+            }
+            let mut st_fp = fp;
+            st_fp.protected = true;
+            canvas.compute_canvas(spans, &st_fp);
+            if !canvas.has_keep_bg && canvas.exceeds_transparent_spill(spans, i32::MAX) {
+                continue;
+            }
+            canvas.apply_top_step(&st_fp, steps.len() as i32, spans);
+            steps.push(st_fp);
+        }
+    };
+
+    let apply_face_marks = |canvas: &mut SmoothCanvas, steps: &mut Vec<SmoothStep>, spans: &mut ScanSpans, cap: usize| {
+        // 先铺睫毛/嘴弧反切对，最后铺高光反切对与眼珠白高光（保证白高光永居最顶层）
+        for pass_hi in [false, true] {
+            for &(fa, fb) in &pf_res.face_mark_pairs {
+                if fa.is_highlight != pass_hi {
+                    continue;
+                }
+                if steps.len() + 2 > cap {
+                    break;
+                }
+                let is_mouth_pair = !fa.is_highlight && point_in_box(fa.cx, fa.cy, mouth_box_1280);
+                let opt = optimize_explicit_pair_occlude(canvas, fa, fb, cfg.solver_mode)
+                    .filter(|x| x.2 > 0.2)
+                    .or_else(|| {
+                        if is_mouth_pair {
+                            Some((fa, fb, 1.0))
+                        } else {
+                            None
+                        }
+                    });
+                if let Some((mut pa, mut pb, _pg)) = opt {
+                    let mut sa_sp = ScanSpans::new(canvas.h);
+                    canvas.compute_canvas(&mut sa_sp, &pa);
+                    let mut sb_sp = ScanSpans::new(canvas.h);
+                    canvas.compute_canvas(&mut sb_sp, &pb);
+                    if !canvas.has_keep_bg
+                        && (canvas.exceeds_transparent_spill(&sa_sp, i32::MAX)
+                            || canvas.exceeds_transparent_spill(&sb_sp, i32::MAX))
+                    {
+                        continue;
+                    }
+                    pa.protected = true;
+                    pa.is_highlight = fa.is_highlight;
+                    pb.protected = true;
+                    pb.is_highlight = fb.is_highlight;
+                    canvas.apply_top_step(&pa, steps.len() as i32, spans);
+                    steps.push(pa);
+                    canvas.apply_top_step(&pb, steps.len() as i32, spans);
+                    steps.push(pb);
+                }
+            }
+            if pass_hi && verified_eye_count > 0 {
+                for &fp in &verified_face_parts {
+                    if !fp.is_highlight || steps.len() >= cap {
+                        continue;
+                    }
+                    let mut st_fp = fp;
+                    st_fp.protected = true;
+                    st_fp.is_highlight = true;
+                    canvas.compute_canvas(spans, &st_fp);
+                    if !canvas.has_keep_bg && canvas.exceeds_transparent_spill(spans, i32::MAX) {
+                        continue;
+                    }
+                    canvas.apply_top_step(&st_fp, steps.len() as i32, spans);
+                    steps.push(st_fp);
+                }
+            }
+        }
+    };
 
     for phase in 0..2 {
         if phase == 1 {
+            if !face_parts_done {
+                face_parts_done = true;
+                apply_face_parts(&mut canvas, &mut steps, &mut spans, main_budget);
+            }
+            if !face_marks_done {
+                face_marks_done = true;
+                apply_face_marks(&mut canvas, &mut steps, &mut spans, main_budget);
+            }
             if ridge_reserve == 0 {
                 break;
             }
@@ -4346,6 +6489,8 @@ pub fn solve_smooth_engine(
                     rem_b,
                     cfg.solver_mode,
                     face_box_1280,
+                    &verified_eye_boxes,
+                    mouth_box_1280,
                 );
             }
             // 专用细脊/嘴线/小花 `pair_gain` 雕刻阶段（优先脸部/嘴/眼 ROI 占 >=50%，补齐 2–5px 细线）
@@ -4372,14 +6517,23 @@ pub fn solve_smooth_engine(
                         })
                         .max_by(|a, b| a.2.total_cmp(&b.2));
                     if let Some((pa, pb, _pg)) = best_ridge.filter(|x| x.2 > 16.0) {
-                        let mut sa_sp = ScanSpans::new(gh);
-                        sa_sp.compute(&pa, gw, gh, canvas.unit);
-                        let mut sb_sp = ScanSpans::new(gh);
-                        sb_sp.compute(&pb, gw, gh, canvas.unit);
+                        let mut sa_sp = ScanSpans::new(canvas.h);
+                        canvas.compute_canvas(&mut sa_sp, &pa);
+                        let mut sb_sp = ScanSpans::new(canvas.h);
+                        canvas.compute_canvas(&mut sb_sp, &pb);
                         if canvas.exceeds_transparent_spill(&sa_sp, i32::MAX)
                             || canvas.exceeds_transparent_spill(&sb_sp, i32::MAX)
                         {
                             break;
+                        }
+                        if canvas
+                            .check_face_overwrite_gate(&pa, &steps, &verified_eye_boxes, mouth_box_1280)
+                            .is_some()
+                            || canvas
+                                .check_face_overwrite_gate(&pb, &steps, &verified_eye_boxes, mouth_box_1280)
+                                .is_some()
+                        {
+                            continue;
                         }
                         canvas.apply_top_step(&pa, steps.len() as i32, &mut spans);
                         steps.push(pa);
@@ -4392,15 +6546,27 @@ pub fn solve_smooth_engine(
             }
             loop_cap = main_budget;
             zero_gain_streak = 0;
+            no_progress_streak = 0;
         }
     while steps.len() < loop_cap {
+        let loop_start_len = steps.len();
         let total_err: f64 = canvas.err.iter().sum();
         if total_err <= 80.0 {
             break;
         }
 
-        // 在预算 ~55% 与 ~82% 执行非破坏性大块完整度清扫（严格走 under/refine_under）
+        // 在预算 ~36% 写入严格原图门控的眼睛结构，~42% 写入五官 Paired Carve 微件 (弯弧睫毛 / 微笑唇弧 / 亚 10px 高光)
         let progress_frac = steps.len() as f64 / main_budget.max(1) as f64;
+        if !face_parts_done && progress_frac >= 0.36 && loop_cap.saturating_sub(steps.len()) >= 4 {
+            face_parts_done = true;
+            apply_face_parts(&mut canvas, &mut steps, &mut spans, loop_cap);
+        }
+        if !face_marks_done && progress_frac >= 0.42 && loop_cap.saturating_sub(steps.len()) >= 2 {
+            face_marks_done = true;
+            apply_face_marks(&mut canvas, &mut steps, &mut spans, loop_cap);
+        }
+
+        // 在预算 ~55% 与 ~82% 执行非破坏性大块完整度清扫（严格走 under/refine_under）
         if !sweep1_done && progress_frac >= 0.55 && loop_cap.saturating_sub(steps.len()) >= 3 {
             sweep1_done = true;
             let rem_b = loop_cap - steps.len();
@@ -4410,6 +6576,8 @@ pub fn solve_smooth_engine(
                 rem_b,
                 cfg.solver_mode,
                 face_box_1280,
+                &verified_eye_boxes,
+                mouth_box_1280,
             );
             if added > 0 {
                 if let Some(cb) = on_progress.as_deref_mut() {
@@ -4427,6 +6595,8 @@ pub fn solve_smooth_engine(
                 rem_b,
                 cfg.solver_mode,
                 face_box_1280,
+                &verified_eye_boxes,
+                mouth_box_1280,
             );
             if added > 0 {
                 if let Some(cb) = on_progress.as_deref_mut() {
@@ -4443,7 +6613,7 @@ pub fn solve_smooth_engine(
                 .par_iter()
                 .map(|&cand| {
                     let mut sp = ScanSpans::new(gh);
-                    sp.compute(&cand, gw, gh, canvas.unit);
+                    canvas.compute_canvas(&mut sp, &cand);
                     let (bk, raw) = canvas.eval_best_color(&sp);
                     let mut c = cand;
                     c.k = bk;
@@ -4451,23 +6621,124 @@ pub fn solve_smooth_engine(
                 })
                 .collect();
             scored_init.sort_by(|a, b| b.0.total_cmp(&a.0));
-            if let Some((_, best0)) = scored_init.first().copied() {
-                let (refined0, raw0, _) =
-                    refine_top_candidate(&canvas, best0, cfg.solver_mode, face_box_1280, true);
+            for (_, cand0) in scored_init.iter().take(6) {
+                let (refined0, raw0, _) = refine_top_candidate(
+                    &canvas,
+                    *cand0,
+                    cfg.solver_mode,
+                    face_box_1280,
+                    &verified_eye_boxes,
+                    mouth_box_1280,
+                    true,
+                    is_master,
+                );
                 if raw0 > 120.0 {
                     canvas.apply_top_step(&refined0, steps.len() as i32, &mut spans);
                     steps.push(refined0);
+                    break;
+                }
+            }
+            if steps.len() > bg_k.is_some() as usize {
+                continue;
+            }
+        }
+
+        // 白发与浅桃白肌角色独立光滑 FaceBase 椭圆基底（铺在 HairBase 之上、五官与刘海发丝之下）
+        if !face_base_done
+            && steps.len() >= (bg_k.is_some() as usize) + 2
+            && steps.len() < loop_cap
+        {
+            if let Some(fb_seed) = face_base_seed {
+                face_base_done = true;
+                let (mut fb_ref, fb_raw, _) = refine_top_candidate(
+                    &canvas,
+                    fb_seed,
+                    cfg.solver_mode,
+                    face_box_1280,
+                    &verified_eye_boxes,
+                    mouth_box_1280,
+                    true,
+                    is_master,
+                );
+                fb_ref.shape_id = SHAPE_ELLIPSE;
+                fb_ref.is_face_base = true;
+                if fb_raw > 40.0
+                    && canvas
+                        .check_face_overwrite_gate(
+                            &fb_ref,
+                            &steps,
+                            &verified_eye_boxes,
+                            mouth_box_1280,
+                        )
+                        .is_none()
+                {
+                    canvas.apply_top_step(&fb_ref, steps.len() as i32, &mut spans);
+                    steps.push(fb_ref);
                     continue;
                 }
             }
         }
 
+        // Outline-Under-Fill 底框先行：在早中期尝试带深色外轮廓的闭环底框+内填色块对
+        if !outline_pairs_done
+            && steps.len() >= (bg_k.is_some() as usize) + 1
+            && steps.len() <= 16
+            && !outline_pairs.is_empty()
+            && loop_cap.saturating_sub(steps.len()) >= 4
+        {
+            outline_pairs_done = true;
+            let ouf_res: Vec<(SmoothStep, SmoothStep, f64)> = outline_pairs
+                .par_iter()
+                .take(8)
+                .filter_map(|&(oa, ob)| {
+                    let (mut pa, mut pb, pg) =
+                        optimize_explicit_pair_occlude(&canvas, oa, ob, cfg.solver_mode)?;
+                    if pg <= 180.0 {
+                        return None;
+                    }
+                    let mut sa_sp = ScanSpans::new(canvas.h);
+                    canvas.compute_canvas(&mut sa_sp, &pa);
+                    let mut sb_sp = ScanSpans::new(canvas.h);
+                    canvas.compute_canvas(&mut sb_sp, &pb);
+                    if canvas.exceeds_transparent_spill(&sa_sp, i32::MAX)
+                        || canvas.exceeds_transparent_spill(&sb_sp, i32::MAX)
+                    {
+                        return None;
+                    }
+                    pa.is_outline_base = true;
+                    pb.is_outline_base = false;
+                    Some((pa, pb, pg))
+                })
+                .collect();
+            for (pa, pb, _) in ouf_res.into_iter().take(3) {
+                if steps.len() + 2 > loop_cap {
+                    break;
+                }
+                if canvas
+                    .check_face_overwrite_gate(&pa, &steps, &verified_eye_boxes, mouth_box_1280)
+                    .is_some()
+                    || canvas
+                        .check_face_overwrite_gate(&pb, &steps, &verified_eye_boxes, mouth_box_1280)
+                        .is_some()
+                {
+                    continue;
+                }
+                canvas.apply_top_step(&pa, steps.len() as i32, &mut spans);
+                steps.push(pa);
+                canvas.apply_top_step(&pb, steps.len() as i32, &mut spans);
+                steps.push(pb);
+            }
+        }
+
         let step_num = steps.len();
+        let face_seeds_slice: &[SmoothStep] = if face_parts_done { &[] } else { &verified_face_parts };
         let pool = generate_candidate_pool(
             &canvas,
             &struct_seeds,
-            &verified_face_parts,
+            face_seeds_slice,
             face_box_1280,
+            &verified_eye_boxes,
+            mouth_box_1280,
             step_num,
             &mut rng,
             cfg.solver_mode,
@@ -4482,7 +6753,7 @@ pub fn solve_smooth_engine(
             .par_iter()
             .map(|&cand| {
                 let mut sp = ScanSpans::new(gh);
-                sp.compute(&cand, gw, gh, canvas.unit);
+                canvas.compute_canvas(&mut sp, &cand);
                 let (bk, raw) = if cand.is_highlight {
                     (cand.k, canvas.eval_color(&sp, cand.k))
                 } else {
@@ -4497,27 +6768,32 @@ pub fn solve_smooth_engine(
 
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-        // 真实 `under(pool)` 探测：在未收缩候选 + 轮转结构种子上并行求最佳底层插层位，并在 refine_under 中重选最优底色
+        // 真实 `under(pool)` 探测：限制探测候选数上限 <= 24 个最紧邻候选，避免 Master 档扫描爆炸
         let min_u_pos = if bg_k.is_some() { 1 } else { 0 };
         let under_win_opt: Option<(usize, SmoothStep, f64, f64)> = if steps.len() >= 2 {
             let mut unshrunk_cands: Vec<SmoothStep> =
-                scored.iter().take(top_k_refine).map(|x| x.2).collect();
-            if !struct_seeds.is_empty() {
+                scored.iter().take(top_k_refine.min(12)).map(|x| x.2).collect();
+            if !struct_seeds.is_empty() && unshrunk_cands.len() < 24 {
                 let slen = struct_seeds.len();
                 let rot_off = (step_num * 5) % slen;
-                let take_s = top_k_refine.min(slen);
+                let rem_u = 24 - unshrunk_cands.len();
+                let take_s = top_k_refine.min(slen).min(rem_u);
                 for idx_s in 0..take_s {
+                    if unshrunk_cands.len() >= 24 {
+                        break;
+                    }
                     let mut sc = struct_seeds[(rot_off + idx_s) % slen];
-                    let gx = (sc.cx / canvas.unit).clamp(0.0, (gw - 1) as f64) as usize;
-                    let gy = (sc.cy / canvas.unit).clamp(0.0, (gh - 1) as f64) as usize;
+                    let gx = ((sc.cx - canvas.ox) / canvas.unit).clamp(0.0, (gw - 1) as f64) as usize;
+                    let gy = ((sc.cy - canvas.oy) / canvas.unit).clamp(0.0, (gh - 1) as f64) as usize;
                     let lbl = canvas.orig_labels[gy * gw + gx] as usize;
                     unshrunk_cands.push(sc);
-                    if lbl < NUM_PALETTE && lbl != sc.k {
+                    if lbl < NUM_PALETTE && lbl != sc.k && unshrunk_cands.len() < 24 {
                         sc.k = lbl;
                         unshrunk_cands.push(sc);
                     }
                 }
             }
+            unshrunk_cands.truncate(24);
             let under_evals: Vec<(usize, SmoothStep, f64)> = unshrunk_cands
                 .par_iter()
                 .filter_map(|&cand| {
@@ -4544,15 +6820,52 @@ pub fn solve_smooth_engine(
             None
         };
 
-        // Top-K 并行多起点精修 + exact 抛光
-        let top_cands: Vec<SmoothStep> = scored
-            .iter()
-            .take(top_k_refine)
-            .map(|x| x.2)
-            .collect();
+        // Top-K 并行多起点精修：transparent 模式下顺延补足非溢出候选，绝不让前排 2 个溢边候选触发连环清零早停
+        let top_cands: Vec<SmoothStep> = if canvas.has_keep_bg {
+            scored.iter().take(top_k_refine).map(|x| x.2).collect()
+        } else {
+            let mut picked = Vec::with_capacity(top_k_refine);
+            let mut backup = Vec::with_capacity(top_k_refine);
+            let scan_lim = scored.len().min(top_k_refine.max(48));
+            let mut sp_chk = ScanSpans::new(gh);
+            for &(_, raw, cand) in scored.iter().take(scan_lim) {
+                if raw <= 0.0 {
+                    break;
+                }
+                canvas.compute_canvas(&mut sp_chk, &cand);
+                if !canvas.exceeds_transparent_spill(&sp_chk, i32::MAX) {
+                    picked.push(cand);
+                    if picked.len() >= top_k_refine {
+                        break;
+                    }
+                } else if backup.len() < top_k_refine {
+                    backup.push(cand);
+                }
+            }
+            if picked.len() < top_k_refine {
+                for b in backup {
+                    picked.push(b);
+                    if picked.len() >= top_k_refine {
+                        break;
+                    }
+                }
+            }
+            picked
+        };
         let refined_list: Vec<(SmoothStep, f64, f64)> = top_cands
             .par_iter()
-            .map(|&cand| refine_top_candidate(&canvas, cand, cfg.solver_mode, face_box_1280, false))
+            .map(|&cand| {
+                refine_top_candidate(
+                    &canvas,
+                    cand,
+                    cfg.solver_mode,
+                    face_box_1280,
+                    &verified_eye_boxes,
+                    mouth_box_1280,
+                    false,
+                    is_master,
+                )
+            })
             .collect();
 
         let best_refined = refined_list
@@ -4581,34 +6894,107 @@ pub fn solve_smooth_engine(
         }
         zero_gain_streak = 0;
 
-        if let Some((u_pos, u_step, _, _)) = chosen_under {
+        // 五官防覆写门控辅助闭包：若大块覆盖 protected 五官且未显著降噪，尝试转为 insert_under 置于五官下方或切换无冲突次优候选
+        let commit_with_face_guard = |cand: SmoothStep,
+                                      canvas: &mut SmoothCanvas,
+                                      steps: &mut Vec<SmoothStep>,
+                                      spans: &mut ScanSpans|
+         -> bool {
+            if let Some(prot_pos) =
+                canvas.check_face_overwrite_gate(&cand, steps, &verified_eye_boxes, mouth_box_1280)
+            {
+                if prot_pos > min_u_pos {
+                    let (u_pos, ug) =
+                        canvas.eval_under_best_pos_capped(&cand, prot_pos, min_u_pos, spans);
+                    if u_pos >= min_u_pos && u_pos <= prot_pos && ug > 20.0 {
+                        let (us, u_raw, _) = canvas.refine_under(cand, u_pos, cfg.solver_mode, spans);
+                        if u_raw > 20.0 {
+                            canvas.insert_under(&us, u_pos, spans);
+                            steps.insert(u_pos, us);
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            canvas.apply_top_step(&cand, steps.len() as i32, spans);
+            steps.push(cand);
+            true
+        };
+
+        if let Some((u_pos, u_step, _, _)) = chosen_under.filter(|&(up, us, _, _)| {
+            canvas
+                .check_face_overwrite_gate(&us, &steps, &verified_eye_boxes, mouth_box_1280)
+                .map_or(true, |prot_pos| up <= prot_pos)
+        }) {
             canvas.insert_under(&u_step, u_pos, &mut spans);
             steps.insert(u_pos, u_step);
         } else if loop_cap - steps.len() >= 2
             && steps.len() >= 4
             && (steps.len() % pair_stride == 0)
         {
-            // 周期性在 Top-4 候选上尝试 `pair_gain(a, b)` 双层遮挡反切（确保 2 层总收益 >= 1.25× 单层，绝不在主块未铺完前抢占预算）
-            let mut best_pair: Option<(SmoothStep, SmoothStep, f64)> = None;
-            for &(ca, _, _) in refined_list.iter().take(4) {
-                if let Some((pa, pb, pg)) = optimize_pair_occlude(&canvas, ca, cfg.solver_mode) {
-                    if best_pair.as_ref().map_or(true, |bp| pg > bp.2) {
-                        best_pair = Some((pa, pb, pg));
-                    }
+            // 并行化 Top-4 候选上的 `optimize_pair_occlude` 双层遮挡反切（防 Master 热点阻塞）
+            let pair_seeds: Vec<SmoothStep> = refined_list.iter().take(4).map(|x| x.0).collect();
+            let best_pair = pair_seeds
+                .par_iter()
+                .filter_map(|&ca| optimize_pair_occlude(&canvas, ca, cfg.solver_mode))
+                .max_by(|a, b| a.2.total_cmp(&b.2));
+
+            let pair_ok = best_pair.filter(|(pa, pb, pg)| {
+                if *pg <= best_raw * 1.25 {
+                    return false;
                 }
-            }
-            if let Some((pa, pb, _pair_g)) = best_pair.filter(|x| x.2 > best_raw * 1.25) {
+                let mut sp_a = ScanSpans::new(gh);
+                canvas.compute_canvas(&mut sp_a, pa);
+                let mut sp_b = ScanSpans::new(gh);
+                canvas.compute_canvas(&mut sp_b, pb);
+                !canvas.exceeds_transparent_spill(&sp_a, i32::MAX)
+                    && !canvas.exceeds_transparent_spill(&sp_b, i32::MAX)
+                    && canvas
+                        .check_face_overwrite_gate(pa, &steps, &verified_eye_boxes, mouth_box_1280)
+                        .is_none()
+                    && canvas
+                        .check_face_overwrite_gate(pb, &steps, &verified_eye_boxes, mouth_box_1280)
+                        .is_none()
+            });
+
+            if let Some((pa, pb, _pair_g)) = pair_ok {
                 canvas.apply_top_step(&pa, steps.len() as i32, &mut spans);
                 steps.push(pa);
                 canvas.apply_top_step(&pb, steps.len() as i32, &mut spans);
                 steps.push(pb);
-            } else {
-                canvas.apply_top_step(&best_step, steps.len() as i32, &mut spans);
-                steps.push(best_step);
+            } else if !commit_with_face_guard(best_step, &mut canvas, &mut steps, &mut spans) {
+                let mut fallback_sorted = refined_list.clone();
+                fallback_sorted.sort_by(|a, b| b.2.total_cmp(&a.2));
+                for &(alt_s, alt_raw, _) in fallback_sorted.iter().skip(1) {
+                    if alt_raw <= 14.0 {
+                        break;
+                    }
+                    if commit_with_face_guard(alt_s, &mut canvas, &mut steps, &mut spans) {
+                        break;
+                    }
+                }
+            }
+        } else if !commit_with_face_guard(best_step, &mut canvas, &mut steps, &mut spans) {
+            let mut fallback_sorted = refined_list.clone();
+            fallback_sorted.sort_by(|a, b| b.2.total_cmp(&a.2));
+            for &(alt_s, alt_raw, _) in fallback_sorted.iter().skip(1) {
+                if alt_raw <= 14.0 {
+                    break;
+                }
+                if commit_with_face_guard(alt_s, &mut canvas, &mut steps, &mut spans) {
+                    break;
+                }
+            }
+        }
+
+        if steps.len() == loop_start_len {
+            no_progress_streak += 1;
+            if no_progress_streak >= 6 {
+                break;
             }
         } else {
-            canvas.apply_top_step(&best_step, steps.len() as i32, &mut spans);
-            steps.push(best_step);
+            no_progress_streak = 0;
         }
 
         if struct_seeds.len() > 24 && steps.len() % 12 == 0 {
@@ -4629,7 +7015,7 @@ pub fn solve_smooth_engine(
         if steps.len() >= main_budget {
             break;
         }
-        spans.compute(&acc, gw, gh, canvas.unit);
+        canvas.compute_canvas(&mut spans, &acc);
         let g = canvas.eval_color(&spans, acc.k);
         if g > 45.0 {
             canvas.apply_top_step(&acc, steps.len() as i32, &mut spans);
@@ -4642,11 +7028,20 @@ pub fn solve_smooth_engine(
         let passes = match cfg.preset {
             QualityPreset::Lean => 1,
             QualityPreset::Artisan => 3,
-            QualityPreset::Master => 4,
+            QualityPreset::Master => 8,
         };
-        tidy_contours(&hybrid_grid, &canvas, &mut steps, passes, bg_k.is_some());
+        tidy_contours(
+            &hybrid_grid,
+            &canvas,
+            &mut steps,
+            passes,
+            bg_k.is_some(),
+            face_box_1280,
+            &verified_eye_boxes,
+            mouth_box_1280,
+        );
 
-        // 若 tidy_contours 清理掉冗余层后仍有充足空余预算且残差未收敛，在 Artisan/Master 下执行回填精修 + 1 轮轻抛光
+        // 若 tidy_contours 清理掉冗余层后仍有充足空余预算且残差未收敛，在 Artisan/Master 下执行回填精修 + 精修抛光
         if cfg.preset != QualityPreset::Lean && steps.len() + 4 <= main_budget {
             canvas.rebuild_from_steps(&steps, bg_k, &mut spans);
             let rem_refill = main_budget.saturating_sub(steps.len());
@@ -4656,9 +7051,14 @@ pub fn solve_smooth_engine(
                 rem_refill,
                 cfg.solver_mode,
                 face_box_1280,
+                &verified_eye_boxes,
+                mouth_box_1280,
             );
             let mut refill_streak = 0usize;
-            while steps.len() < main_budget {
+            let mut refill_iters = 0usize;
+            let max_refill_iters = main_budget.saturating_sub(steps.len()) * 3 + 8;
+            while steps.len() < main_budget && refill_iters < max_refill_iters {
+                refill_iters += 1;
                 let total_err: f64 = canvas.err.iter().sum();
                 if total_err <= 80.0 {
                     break;
@@ -4666,8 +7066,10 @@ pub fn solve_smooth_engine(
                 let r_pool = generate_candidate_pool(
                     &canvas,
                     &struct_seeds,
-                    &verified_face_parts,
+                    &[],
                     face_box_1280,
+                    &verified_eye_boxes,
+                    mouth_box_1280,
                     steps.len(),
                     &mut rng,
                     cfg.solver_mode,
@@ -4680,7 +7082,7 @@ pub fn solve_smooth_engine(
                     .par_iter()
                     .map(|&cand| {
                         let mut sp = ScanSpans::new(gh);
-                        sp.compute(&cand, gw, gh, canvas.unit);
+                        canvas.compute_canvas(&mut sp, &cand);
                         let (bk, raw) = if cand.is_highlight {
                             (cand.k, canvas.eval_color(&sp, cand.k))
                         } else {
@@ -4692,10 +7094,51 @@ pub fn solve_smooth_engine(
                     })
                     .collect();
                 r_scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-                let r_top: Vec<SmoothStep> = r_scored.into_iter().take(top_k_refine / 2 + 1).map(|x| x.1).collect();
+                let r_top_n = top_k_refine / 2 + 1;
+                let r_top: Vec<SmoothStep> = if canvas.has_keep_bg {
+                    r_scored.into_iter().take(r_top_n).map(|x| x.1).collect()
+                } else {
+                    let mut picked = Vec::with_capacity(r_top_n);
+                    let mut backup = Vec::with_capacity(r_top_n);
+                    let mut sp_chk = ScanSpans::new(gh);
+                    for (sc, cand) in r_scored.into_iter().take(r_top_n.max(24)) {
+                        if sc <= 0.0 {
+                            break;
+                        }
+                        canvas.compute_canvas(&mut sp_chk, &cand);
+                        if !canvas.exceeds_transparent_spill(&sp_chk, i32::MAX) {
+                            picked.push(cand);
+                            if picked.len() >= r_top_n {
+                                break;
+                            }
+                        } else if backup.len() < r_top_n {
+                            backup.push(cand);
+                        }
+                    }
+                    if picked.len() < r_top_n {
+                        for b in backup {
+                            picked.push(b);
+                            if picked.len() >= r_top_n {
+                                break;
+                            }
+                        }
+                    }
+                    picked
+                };
                 let r_best = r_top
                     .par_iter()
-                    .map(|&cand| refine_top_candidate(&canvas, cand, cfg.solver_mode, face_box_1280, false))
+                    .map(|&cand| {
+                        refine_top_candidate(
+                            &canvas,
+                            cand,
+                            cfg.solver_mode,
+                            face_box_1280,
+                            &verified_eye_boxes,
+                            mouth_box_1280,
+                            false,
+                            is_master,
+                        )
+                    })
                     .max_by(|a, b| a.2.total_cmp(&b.2));
                 if let Some((rs, raw, weighted)) = r_best {
                     if raw <= 14.0 {
@@ -4706,6 +7149,38 @@ pub fn solve_smooth_engine(
                         continue;
                     }
                     refill_streak = 0;
+                    if let Some(prot_pos) = canvas.check_face_overwrite_gate(
+                        &rs,
+                        &steps,
+                        &verified_eye_boxes,
+                        mouth_box_1280,
+                    ) {
+                        let mut inserted = false;
+                        if prot_pos > (bg_k.is_some() as usize) {
+                            let (u_pos, ug) = canvas.eval_under_best_pos_capped(
+                                &rs,
+                                prot_pos,
+                                bg_k.is_some() as usize,
+                                &mut spans,
+                            );
+                            if u_pos >= (bg_k.is_some() as usize) && u_pos <= prot_pos && ug > 20.0 {
+                                let (us, ug_raw, _) =
+                                    canvas.refine_under(rs, u_pos, cfg.solver_mode, &mut spans);
+                                if ug_raw > 20.0 {
+                                    canvas.insert_under(&us, u_pos, &mut spans);
+                                    steps.insert(u_pos, us);
+                                    inserted = true;
+                                }
+                            }
+                        }
+                        if !inserted {
+                            refill_streak += 1;
+                            if refill_streak >= 3 {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
                     let (u_pos, u_gain) =
                         canvas.eval_under_best_pos(&rs, steps.len(), if bg_k.is_some() { 1 } else { 0 }, &mut spans);
                     if u_pos >= (bg_k.is_some() as usize) && u_pos < steps.len() && u_gain * shape_mode_bias(rs.shape_id, cfg.solver_mode) > weighted * 0.94 {
@@ -4722,11 +7197,428 @@ pub fn solve_smooth_engine(
                     break;
                 }
             }
-            tidy_contours(&hybrid_grid, &canvas, &mut steps, 1, bg_k.is_some());
+            let refill_tidy_passes = if cfg.preset == QualityPreset::Master { 2 } else { 1 };
+            tidy_contours(
+                &hybrid_grid,
+                &canvas,
+                &mut steps,
+                refill_tidy_passes,
+                bg_k.is_some(),
+                face_box_1280,
+                &verified_eye_boxes,
+                mouth_box_1280,
+            );
         }
     }
 
-    // 7. 终极硬预算护栏 + 仅标记通过全局竞标的实测高光索引（无强制锁定 protected_indices）
+    // 6.5 Master 档 1280×960 原生像素级局部面部/五官/指缝/细眉精雕通道 (`solve_face_roi_1280`)
+    if use_face_roi_1280 && steps.len() < max_layers {
+        if let Some([fx0, fy0, fx1, fy1]) = face_box_1280 {
+            let fw = (fx1 - fx0).max(20.0);
+            let fh = (fy1 - fy0).max(20.0);
+            let pad_x = (fw * 0.38).max(32.0);
+            let pad_yt = (fh * 0.32).max(28.0);
+            let pad_yb = (fh * 0.36).max(32.0);
+            let rx0 = (fx0 - pad_x).floor().max(0.0) as usize;
+            let ry0 = (fy0 - pad_yt).floor().max(0.0) as usize;
+            let rx1 = ((fx1 + pad_x).ceil() as usize).min(CANVAS_W as usize).max(rx0 + 16);
+            let ry1 = ((fy1 + pad_yb).ceil() as usize).min(CANVAS_H as usize).max(ry0 + 16);
+
+            let mut roi_canvas = SmoothCanvas::build_roi(
+                orig_1280,
+                &hybrid_1280,
+                &fg_mask_1280,
+                draft,
+                &alpha_1280,
+                cfg.bg_mode,
+                bg_k,
+                [rx0, ry0, rx1, ry1],
+                face_box_1280,
+                &verified_eye_boxes,
+                mouth_box_1280,
+            );
+            let roi_w = roi_canvas.w;
+            let roi_h = roi_canvas.h;
+            let mut roi_spans = ScanSpans::new(roi_h);
+            roi_canvas.rebuild_from_steps(&steps, bg_k, &mut roi_spans);
+            let mut global_len = steps.len();
+
+            // 在 1280×960 原生局部分辨率上先行精准写入实测双层蓝瞳+高光+弯弧睫毛+微笑嘴
+            apply_face_parts(&mut roi_canvas, &mut steps, &mut roi_spans, max_layers);
+            apply_face_marks(&mut roi_canvas, &mut steps, &mut roi_spans, max_layers);
+
+            let rem_after_marks = max_layers.saturating_sub(steps.len());
+            let roi_ridge_reserve = if roi_canvas.ridge_indices.len() >= 16 {
+                (rem_after_marks / 3).min(8)
+            } else {
+                0
+            };
+            let roi_loop_cap = max_layers.saturating_sub(roi_ridge_reserve);
+            let min_u_pos = if bg_k.is_some() { 1 } else { 0 };
+            let mut roi_zero_streak = 0usize;
+            let mut roi_noprog_streak = 0usize;
+
+            while steps.len() < roi_loop_cap {
+                let start_len = steps.len();
+                let total_err: f64 = roi_canvas.err.iter().sum();
+                if total_err <= 800.0 {
+                    break;
+                }
+                let roi_pool = generate_candidate_pool(
+                    &roi_canvas,
+                    &[],
+                    &[],
+                    face_box_1280,
+                    &verified_eye_boxes,
+                    mouth_box_1280,
+                    steps.len(),
+                    &mut rng,
+                    cfg.solver_mode,
+                    900,
+                );
+                if roi_pool.is_empty() {
+                    break;
+                }
+                let mut roi_scored: Vec<(f64, f64, SmoothStep)> = roi_pool
+                    .par_iter()
+                    .map(|&cand| {
+                        let mut sp = ScanSpans::new(roi_h);
+                        roi_canvas.compute_canvas(&mut sp, &cand);
+                        let (bk, raw) = if cand.is_highlight {
+                            (cand.k, roi_canvas.eval_color(&sp, cand.k))
+                        } else {
+                            roi_canvas.eval_best_color(&sp)
+                        };
+                        let mut c = cand;
+                        c.k = bk;
+                        (raw * shape_mode_bias(c.shape_id, cfg.solver_mode), raw, c)
+                    })
+                    .collect();
+                roi_scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+                let roi_under_opt: Option<(usize, SmoothStep, f64, f64)> = if steps.len() >= 2 {
+                    let u_cands: Vec<SmoothStep> = roi_scored.iter().take(12).map(|x| x.2).collect();
+                    let u_evals: Vec<(usize, SmoothStep, f64)> = u_cands
+                        .par_iter()
+                        .filter_map(|&cand| {
+                            let mut sp = ScanSpans::new(roi_h);
+                            let (pos, ug) =
+                                roi_canvas.eval_under_best_pos(&cand, steps.len(), min_u_pos, &mut sp);
+                            let bias = shape_mode_bias(cand.shape_id, cfg.solver_mode);
+                            if pos >= min_u_pos && pos < steps.len() && ug * bias > 220.0 {
+                                Some((pos, cand, ug * bias))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    u_evals
+                        .into_iter()
+                        .max_by(|a, b| a.2.total_cmp(&b.2))
+                        .map(|(u_pos, cand, _)| {
+                            let mut sp = ScanSpans::new(roi_h);
+                            let (us, raw_g, w_g) =
+                                roi_canvas.refine_under(cand, u_pos, cfg.solver_mode, &mut sp);
+                            (u_pos, us, raw_g, w_g)
+                        })
+                } else {
+                    None
+                };
+
+                let top_n = 16usize;
+                let roi_top: Vec<SmoothStep> = if roi_canvas.has_keep_bg {
+                    roi_scored.iter().take(top_n).map(|x| x.2).collect()
+                } else {
+                    let mut picked = Vec::with_capacity(top_n);
+                    let mut backup = Vec::with_capacity(top_n);
+                    let mut sp_chk = ScanSpans::new(roi_h);
+                    for &(_, raw, cand) in roi_scored.iter().take(36) {
+                        if raw <= 0.0 {
+                            break;
+                        }
+                        roi_canvas.compute_canvas(&mut sp_chk, &cand);
+                        if !roi_canvas.exceeds_transparent_spill(&sp_chk, i32::MAX) {
+                            picked.push(cand);
+                            if picked.len() >= top_n {
+                                break;
+                            }
+                        } else if backup.len() < top_n {
+                            backup.push(cand);
+                        }
+                    }
+                    if picked.len() < top_n {
+                        for b in backup {
+                            picked.push(b);
+                            if picked.len() >= top_n {
+                                break;
+                            }
+                        }
+                    }
+                    picked
+                };
+                let roi_refined: Vec<(SmoothStep, f64, f64)> = roi_top
+                    .par_iter()
+                    .map(|&cand| {
+                        refine_top_candidate(
+                            &roi_canvas,
+                            cand,
+                            cfg.solver_mode,
+                            face_box_1280,
+                            &verified_eye_boxes,
+                            mouth_box_1280,
+                            true,
+                            true,
+                        )
+                    })
+                    .collect();
+                let (best_step, best_raw, best_weighted) =
+                    match roi_refined.iter().copied().max_by(|a, b| a.2.total_cmp(&b.2)) {
+                        Some(v) => v,
+                        None => break,
+                    };
+                let chosen_under = roi_under_opt.filter(|&(_, _, u_raw, u_w)| {
+                    u_raw > 220.0 && u_w > best_weighted * 0.94
+                });
+                let best_overall = chosen_under.map(|x| x.2.max(best_raw)).unwrap_or(best_raw);
+                if best_overall <= 80.0 {
+                    roi_zero_streak += 1;
+                    if roi_zero_streak >= 3 {
+                        break;
+                    }
+                    continue;
+                }
+                roi_zero_streak = 0;
+
+                if let Some((u_pos, u_step, _, _)) = chosen_under.filter(|&(up, us, _, _)| {
+                    roi_canvas
+                        .check_face_overwrite_gate(&us, &steps, &verified_eye_boxes, mouth_box_1280)
+                        .map_or(true, |prot_pos| up <= prot_pos)
+                }) {
+                    roi_canvas.insert_under(&u_step, u_pos, &mut roi_spans);
+                    steps.insert(u_pos, u_step);
+                    if u_pos < global_len {
+                        global_len += 1;
+                    }
+                } else if roi_loop_cap.saturating_sub(steps.len()) >= 2 {
+                    let pair_seeds: Vec<SmoothStep> =
+                        roi_refined.iter().take(4).map(|x| x.0).collect();
+                    let best_pair = pair_seeds
+                        .par_iter()
+                        .filter_map(|&ca| optimize_pair_occlude(&roi_canvas, ca, cfg.solver_mode))
+                        .max_by(|a, b| a.2.total_cmp(&b.2));
+                    let mut paired_ok = false;
+                    if let Some((pa, pb, pg)) =
+                        best_pair.filter(|x| x.2 > best_weighted * 1.04 && x.2 > 220.0)
+                    {
+                        let mut sa = ScanSpans::new(roi_h);
+                        let mut sb = ScanSpans::new(roi_h);
+                        roi_canvas.compute_canvas(&mut sa, &pa);
+                        roi_canvas.compute_canvas(&mut sb, &pb);
+                        let spill = !roi_canvas.has_keep_bg
+                            && (roi_canvas.exceeds_transparent_spill(&sa, i32::MAX)
+                                || roi_canvas.exceeds_transparent_spill(&sb, i32::MAX));
+                        let ovw = roi_canvas
+                            .check_face_overwrite_gate(
+                                &pa,
+                                &steps,
+                                &verified_eye_boxes,
+                                mouth_box_1280,
+                            )
+                            .is_some()
+                            || roi_canvas
+                                .check_face_overwrite_gate(
+                                    &pb,
+                                    &steps,
+                                    &verified_eye_boxes,
+                                    mouth_box_1280,
+                                )
+                                .is_some();
+                        if !spill && !ovw && pg > 0.0 {
+                            roi_canvas.apply_top_step(&pa, steps.len() as i32, &mut roi_spans);
+                            steps.push(pa);
+                            roi_canvas.apply_top_step(&pb, steps.len() as i32, &mut roi_spans);
+                            steps.push(pb);
+                            paired_ok = true;
+                        }
+                    }
+                    if !paired_ok {
+                        let mut committed = false;
+                        for (cand, _, _) in &roi_refined {
+                            if roi_canvas
+                                .check_face_overwrite_gate(
+                                    cand,
+                                    &steps,
+                                    &verified_eye_boxes,
+                                    mouth_box_1280,
+                                )
+                                .is_none()
+                            {
+                                roi_canvas.apply_top_step(cand, steps.len() as i32, &mut roi_spans);
+                                steps.push(*cand);
+                                committed = true;
+                                break;
+                            }
+                        }
+                        if !committed {
+                            if let Some(prot_pos) = roi_canvas.check_face_overwrite_gate(
+                                &best_step,
+                                &steps,
+                                &verified_eye_boxes,
+                                mouth_box_1280,
+                            ) {
+                                if prot_pos > min_u_pos {
+                                    let (u_pos, ug) = roi_canvas.eval_under_best_pos_capped(
+                                        &best_step,
+                                        prot_pos,
+                                        min_u_pos,
+                                        &mut roi_spans,
+                                    );
+                                    if u_pos >= min_u_pos && u_pos <= prot_pos && ug > 220.0 {
+                                        let (us, u_raw, _) = roi_canvas.refine_under(
+                                            best_step,
+                                            u_pos,
+                                            cfg.solver_mode,
+                                            &mut roi_spans,
+                                        );
+                                        if u_raw > 220.0 {
+                                            roi_canvas.insert_under(&us, u_pos, &mut roi_spans);
+                                            steps.insert(u_pos, us);
+                                            if u_pos < global_len {
+                                                global_len += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if roi_canvas
+                    .check_face_overwrite_gate(
+                        &best_step,
+                        &steps,
+                        &verified_eye_boxes,
+                        mouth_box_1280,
+                    )
+                    .is_none()
+                {
+                    roi_canvas.apply_top_step(&best_step, steps.len() as i32, &mut roi_spans);
+                    steps.push(best_step);
+                }
+
+                if steps.len() == start_len {
+                    roi_noprog_streak += 1;
+                    if roi_noprog_streak >= 4 {
+                        break;
+                    }
+                } else {
+                    roi_noprog_streak = 0;
+                }
+            }
+
+            // 1280×960 细眉/双眼皮/手指暗缝/发丝 Paired Carve 补充雕刻
+            if roi_ridge_reserve > 0 && steps.len() + 2 <= max_layers {
+                let mut r_rounds = 0usize;
+                while r_rounds < 8 && steps.len() + 2 <= max_layers {
+                    r_rounds += 1;
+                    let r_seeds = generate_ridge_pair_seeds(
+                        &roi_canvas,
+                        &mut rng,
+                        10,
+                        &[14.0, 22.0, 32.0],
+                        face_box_1280,
+                        &verified_eye_boxes,
+                        mouth_box_1280,
+                    );
+                    if r_seeds.is_empty() {
+                        break;
+                    }
+                    let best_r = r_seeds
+                        .par_iter()
+                        .filter_map(|&(sa, sb)| {
+                            optimize_explicit_pair_occlude(&roi_canvas, sa, sb, cfg.solver_mode)
+                        })
+                        .max_by(|a, b| a.2.total_cmp(&b.2));
+                    if let Some((pa, pb, _)) = best_r.filter(|x| x.2 > 40.0) {
+                        let mut sa_sp = ScanSpans::new(roi_h);
+                        let mut sb_sp = ScanSpans::new(roi_h);
+                        roi_canvas.compute_canvas(&mut sa_sp, &pa);
+                        roi_canvas.compute_canvas(&mut sb_sp, &pb);
+                        let spill = !roi_canvas.has_keep_bg
+                            && (roi_canvas.exceeds_transparent_spill(&sa_sp, i32::MAX)
+                                || roi_canvas.exceeds_transparent_spill(&sb_sp, i32::MAX));
+                        let ovw = roi_canvas
+                            .check_face_overwrite_gate(
+                                &pa,
+                                &steps,
+                                &verified_eye_boxes,
+                                mouth_box_1280,
+                            )
+                            .is_some()
+                            || roi_canvas
+                                .check_face_overwrite_gate(
+                                    &pb,
+                                    &steps,
+                                    &verified_eye_boxes,
+                                    mouth_box_1280,
+                                )
+                                .is_some();
+                        if spill || ovw {
+                            continue;
+                        }
+                        roi_canvas.apply_top_step(&pa, steps.len() as i32, &mut roi_spans);
+                        steps.push(pa);
+                        roi_canvas.apply_top_step(&pb, steps.len() as i32, &mut roi_spans);
+                        steps.push(pb);
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            // 1280×960 局部 MRF 光滑精修（仅精修本阶段新增层，保护 global_len 之前层与全部 protected 五官微件）
+            if cfg.allow_polish && steps.len() > global_len + 1 {
+                let mut roi_rgba_u8 = vec![0u8; roi_w * roi_h * 4];
+                let mut roi_rgb = vec![[0.0f64; 3]; roi_w * roi_h];
+                let mut roi_vis = vec![false; roi_w * roi_h];
+                let cw = CANVAS_W as usize;
+                for y in 0..roi_h {
+                    let fy = ry0 + y;
+                    for x in 0..roi_w {
+                        let fx = rx0 + x;
+                        let i = y * roi_w + x;
+                        let p = hybrid_1280.get_pixel(fx as u32, fy as u32).0;
+                        let o = i * 4;
+                        roi_rgba_u8[o] = p[0];
+                        roi_rgba_u8[o + 1] = p[1];
+                        roi_rgba_u8[o + 2] = p[2];
+                        roi_rgba_u8[o + 3] = p[3];
+                        roi_rgb[i] = [p[0] as f64, p[1] as f64, p[2] as f64];
+                        roi_vis[i] = cfg.bg_mode == BgMode::Keep || fg_mask_1280[fy * cw + fx] >= 128;
+                    }
+                }
+                let roi_hybrid_grid = WorkingImage {
+                    w: roi_w,
+                    h: roi_h,
+                    unit: 1.0,
+                    rgb: roi_rgb,
+                    rgba_u8: roi_rgba_u8,
+                    visible: roi_vis,
+                };
+                tidy_contours_range(
+                    &roi_hybrid_grid,
+                    &roi_canvas,
+                    &mut steps,
+                    4,
+                    global_len,
+                    face_box_1280,
+                    &verified_eye_boxes,
+                    mouth_box_1280,
+                );
+            }
+        }
+    }
+
+    // 7. 终极硬预算护栏 + 仅记录实测五官/高光、Outline-Under-Fill 底框与独立 FaceBase 索引
     if steps.len() > max_layers {
         steps.truncate(max_layers);
     }
@@ -4742,8 +7634,12 @@ pub fn solve_smooth_engine(
         ));
     }
 
+    let mut protected_indices = Vec::new();
     let mut highlight_indices = Vec::new();
+    let mut outline_indices = Vec::new();
+    let mut face_base_indices = Vec::new();
     let mut stickers = Vec::with_capacity(steps.len());
+    let has_verified_face = verified_eye_count > 0 || verified_mouth_count > 0;
     for (idx, s) in steps.iter().enumerate() {
         let in_ver_eye = verified_eye_count > 0
             && !s.full_bg
@@ -4756,13 +7652,24 @@ pub fn solve_smooth_engine(
         if s.is_highlight || in_ver_eye {
             highlight_indices.push(idx);
         }
+        if has_verified_face && s.protected && !s.is_outline_base {
+            protected_indices.push(idx);
+        }
+        if s.is_outline_base {
+            outline_indices.push(idx);
+        }
+        if s.is_face_base {
+            face_base_indices.push(idx);
+        }
         stickers.push(s.to_sticker());
     }
 
     SmoothEngineOutput {
         stickers,
-        protected_indices: Vec::new(),
+        protected_indices,
         highlight_indices,
+        outline_indices,
+        face_base_indices,
         verified_eye_count,
         verified_mouth_count,
         verified_eye_boxes,

@@ -9,10 +9,13 @@ pub use cel_compiler::{
     compile_cel_draft, compile_cel_draft_with_unify, CelDraft, CelRegion, ColorRecipe,
     ColorSlotSummary, DraftOptions, LineartStyle, SolverMode,
 };
-pub use depth_planner::{detect_face_features, plan_depth_order, DepthPlan, FaceFeatures, LayerPlan, TriMask};
+pub use depth_planner::{
+    detect_face_features, detect_face_features_pure_rust, plan_depth_order, DepthPlan, FaceFeatures,
+    LayerPlan, TriMask,
+};
 pub use face_artisan::{
-    build_face_guidance, generate_face_vectors, ArtisanSticker, FaceVectorBundle, FeatureRoi,
-    SymmetryPairHint,
+    build_face_guidance, detect_multiscale_face_parts_rust, generate_face_vectors, ArtisanSticker,
+    FaceVectorBundle, FeatureRoi, RustFaceParts, SymmetryPairHint,
 };
 pub use matting::{extract_foreground_and_compose, BgMode, ComposeConfig, LayoutMode, MattingResult};
 
@@ -1057,6 +1060,723 @@ mod tests {
             "split left/right horizontal sky/rainbow stripes must all map to z_tier = 0, found {:?}",
             split_sky_non_z0
         );
+    }
+
+    #[test]
+    fn test_fair_peach_vs_wheat_skin_and_no_sage_face_contamination() {
+        // 1. 浅桃白肌 [246, 224, 208]（lum=228.5 >= 222, warm_bias=38 > 34, green_bias=16 <= 18）
+        //    + 暖奶油背景墙 [242, 232, 206] + 头发/衣领隔离框 + 灰绿噪点式面侧冷影 [176, 184, 178] + 白发冷阴影 [175, 198, 226]
+        let mut img = RgbaImage::from_pixel(400, 300, Rgba([242, 232, 206, 255]));
+        // 顶部与两侧白发包裹脸庞（自然隔离暖背景墙）+ 冰蓝冷阴影
+        for y in 20..248 {
+            for x in 105..295 {
+                img.put_pixel(x, y, Rgba([244, 248, 252, 255]));
+            }
+        }
+        for y in 30..110 {
+            for x in 115..155 {
+                img.put_pixel(x, y, Rgba([168, 196, 224, 255]));
+            }
+        }
+        // 中部浅桃白肌脸庞 + 偏灰面侧阴影（绝不可染成 5 灰绿）
+        for y in 115..235 {
+            for x in 140..260 {
+                img.put_pixel(x, y, Rgba([246, 224, 208, 255]));
+            }
+        }
+        for y in 180..225 {
+            for x in 145..175 {
+                img.put_pixel(x, y, Rgba([186, 194, 188, 255]));
+            }
+        }
+        // 双眼与微笑唇线
+        for y in 150..172 {
+            for x in 162..182 {
+                img.put_pixel(x, y, Rgba([28, 42, 86, 255]));
+            }
+            for x in 218..238 {
+                img.put_pixel(x, y, Rgba([28, 42, 86, 255]));
+            }
+        }
+        for x in 188..212 {
+            img.put_pixel(x, 206, Rgba([92, 54, 48, 255]));
+        }
+
+        let mut opts = DraftOptions::default();
+        opts.compose.bg_mode = BgMode::Keep;
+        opts.compose.layout = LayoutMode::Fit;
+        opts.compose.right_margin = 0.0;
+        let draft = compile_cel_draft(&img, &opts);
+        assert!(draft.face.is_some(), "face must be detected");
+
+        let skin_reg = draft
+            .regions
+            .iter()
+            .filter(|r| r.slot == zx_core::palette::ColorSlot::Skin)
+            .max_by_key(|r| r.area)
+            .expect("fair peach skin region must exist");
+        assert_eq!(
+            draft.recipes[skin_reg.recipe_idx].base_idx, 17,
+            "fair peach skin [246, 224, 208] must anchor to 17 (象牙白), not 12 (米黄)"
+        );
+
+        // 严禁面部/肤影/白发阴影出现 5 灰绿污染
+        assert!(
+            draft.regions.iter().all(|r| {
+                let b = draft.recipes[r.recipe_idx].base_idx;
+                !(b == 5
+                    && matches!(
+                        r.slot,
+                        zx_core::palette::ColorSlot::Skin
+                            | zx_core::palette::ColorSlot::SkinShadow
+                            | zx_core::palette::ColorSlot::HairBase
+                            | zx_core::palette::ColorSlot::HairShadow
+                    ))
+            }),
+            "5 (灰绿) must be forbidden in Skin/SkinShadow/white hair shadows"
+        );
+
+        // 空间约束：背景暖墙绝不可误标为 ColorSlot::Skin，Skin 总包围盒应紧致围绕人脸
+        let face_ref = draft.face.as_ref().unwrap();
+        let fbox = face_ref.face_box;
+        for r in draft
+            .regions
+            .iter()
+            .filter(|r| matches!(r.slot, zx_core::palette::ColorSlot::Skin | zx_core::palette::ColorSlot::SkinShadow))
+        {
+            assert!(
+                r.bbox[0] >= fbox[0].saturating_sub(140)
+                    && r.bbox[2] <= fbox[2] + 140
+                    && r.bbox[1] >= fbox[1].saturating_sub(60),
+                "ColorSlot::Skin region {:?} spilled outside face/neck envelope {:?}",
+                r.bbox,
+                fbox
+            );
+        }
+
+        // P1-1 回归校验：eye_box 外扩边缘上的正常肤色绝不可在 lineart_mask 形成矩形“眼镜框”暗线稿污染，
+        // 且原图均匀皮肤边缘必须继续保留为 Skin（不得误归入 HairBase / Lineart）。
+        for eb in [face_ref.left_eye, face_ref.right_eye].into_iter().flatten() {
+            let [ex0, ey0, ex1, ey1] = eb;
+            let mut perimeter_skin_px = 0usize;
+            let mut false_frame_lineart_px = 0usize;
+            let mut false_frame_hair_px = 0usize;
+            for py in ey0.saturating_sub(1)..=(ey1 + 1).min(959) {
+                for px in ex0.saturating_sub(1)..=(ex1 + 1).min(1279) {
+                    let on_border = px <= ex0 + 1 || px + 2 >= ex1 || py <= ey0 + 1 || py + 2 >= ey1;
+                    if !on_border {
+                        continue;
+                    }
+                    let orig_p = draft.canvas_rgba.get_pixel(px, py).0;
+                    let orig_lum = 0.299 * orig_p[0] as f32 + 0.587 * orig_p[1] as f32 + 0.114 * orig_p[2] as f32;
+                    let is_uniform_skin = orig_lum >= 210.0 && orig_p[0] as i32 - orig_p[2] as i32 >= 18;
+                    if !is_uniform_skin {
+                        continue;
+                    }
+                    perimeter_skin_px += 1;
+                    let idx = (py as usize) * 1280 + (px as usize);
+                    if draft.lineart_mask[idx] >= 120 {
+                        false_frame_lineart_px += 1;
+                    }
+                    let rid = draft.label_map[idx];
+                    if rid >= 0 && draft.regions[rid as usize].slot == zx_core::palette::ColorSlot::HairBase {
+                        false_frame_hair_px += 1;
+                    }
+                }
+            }
+            assert!(perimeter_skin_px >= 20, "expected uniform skin around eye_box {:?}", eb);
+            assert_eq!(
+                false_frame_lineart_px, 0,
+                "eye_box {:?} outer skin perimeter polluted lineart_mask (false glasses frame)",
+                eb
+            );
+            assert_eq!(
+                false_frame_hair_px, 0,
+                "eye_box {:?} outer skin perimeter collapsed into HairBase",
+                eb
+            );
+        }
+
+        // 2. 显著偏黄暗小麦肌 [218, 198, 168]（lum=200.5 < 216, green_bias=30 > 18）-> 选用 12 米黄
+        let mut wheat_img = RgbaImage::from_pixel(400, 300, Rgba([240, 245, 250, 255]));
+        for y in 40..250 {
+            for x in 120..280 {
+                wheat_img.put_pixel(x, y, Rgba([218, 198, 168, 255]));
+            }
+        }
+        for y in 110..136 {
+            for x in 155..178 {
+                wheat_img.put_pixel(x, y, Rgba([32, 28, 24, 255]));
+            }
+            for x in 222..245 {
+                wheat_img.put_pixel(x, y, Rgba([32, 28, 24, 255]));
+            }
+        }
+        let wheat_draft = compile_cel_draft(&wheat_img, &opts);
+        let wheat_skin = wheat_draft
+            .regions
+            .iter()
+            .filter(|r| r.slot == zx_core::palette::ColorSlot::Skin)
+            .max_by_key(|r| r.area)
+            .expect("wheat skin region");
+        assert_eq!(
+            wheat_draft.recipes[wheat_skin.recipe_idx].base_idx, 12,
+            "dark wheat skin [218, 198, 168] should map to 12 (米黄)"
+        );
+    }
+
+    #[test]
+    fn test_pure_rust_multiscale_eyes_smile_mouth_and_anti_hallucination() {
+        // 1. 倾斜约 16° 人脸 + 浅青蓝虹膜 + 瞳孔/高光 + 腮红 + 1.5px 深棕微笑唇弧（纯 Rust 零 ONNX）
+        let mut canvas = RgbaImage::from_pixel(1280, 960, Rgba([244, 247, 252, 255]));
+        let mut fg_mask = vec![255u8; 1280 * 960];
+        let cx = 640.0f32;
+        let cy = 470.0f32;
+        let theta = 16.0f32.to_radians();
+        let (ct, st) = (theta.cos(), theta.sin());
+
+        for y in 200..760u32 {
+            for x in 380..900u32 {
+                let dx = x as f32 - cx;
+                let dy = y as f32 - cy;
+                let lx = dx * ct + dy * st;
+                let ly = -dx * st + dy * ct;
+                if (lx / 185.0).powi(2) + (ly / 205.0).powi(2) <= 1.0 {
+                    canvas.put_pixel(x, y, Rgba([250, 232, 220, 255]));
+                }
+            }
+        }
+        // 倾斜局部坐标系下的左右眼（含眼白 + 浅青虹膜 + 深瞳孔 + 高光点）、脸颊腮红与微笑细唇线
+        for y in 200..760u32 {
+            for x in 380..900u32 {
+                let dx = x as f32 - cx;
+                let dy = y as f32 - cy;
+                let lx = dx * ct + dy * st;
+                let ly = -dx * st + dy * ct;
+
+                for &ex in &[-74.0f32, 74.0f32] {
+                    let ey = -28.0f32;
+                    let edx = (lx - ex) / 30.0;
+                    let edy = (ly - ey) / 22.0;
+                    if edx * edx + edy * edy <= 1.0 {
+                        canvas.put_pixel(x, y, Rgba([250, 252, 255, 255]));
+                    }
+                    let id2 = (lx - ex).powi(2) + (ly - ey).powi(2);
+                    if id2 <= 18.0 * 18.0 {
+                        canvas.put_pixel(x, y, Rgba([135, 206, 232, 255])); // 浅青蓝虹膜
+                    }
+                    if id2 <= 8.0 * 8.0 {
+                        canvas.put_pixel(x, y, Rgba([28, 36, 48, 255])); // 瞳孔
+                    }
+                    if (lx - (ex - 6.0)).powi(2) + (ly - (ey - 7.0)).powi(2) <= 4.0 * 4.0 {
+                        canvas.put_pixel(x, y, Rgba([255, 255, 255, 255])); // 高光
+                    }
+                    if (ly - (ey - 20.0)).abs() <= 2.2 && (lx - ex).abs() <= 28.0 {
+                        canvas.put_pixel(x, y, Rgba([38, 30, 32, 255])); // 上睫毛线
+                    }
+                }
+                // 脸颊腮红
+                for &bx in &[-88.0f32, 88.0f32] {
+                    if ((lx - bx) / 28.0).powi(2) + ((ly - 32.0) / 16.0).powi(2) <= 1.0 {
+                        canvas.put_pixel(x, y, Rgba([242, 184, 180, 255]));
+                    }
+                }
+                // 1.5px 细微笑唇弧
+                let smile_y = 86.0 - 0.008 * lx * lx;
+                if lx.abs() <= 32.0 && (ly - smile_y).abs() <= 1.5 {
+                    canvas.put_pixel(x, y, Rgba([82, 46, 44, 255]));
+                }
+            }
+        }
+
+        let face_feat = detect_face_features_pure_rust(&canvas, &fg_mask, [0, 0, 1280, 960])
+            .expect("pure rust must detect tilted pale-iris face");
+        let le = face_feat.left_eye.expect("left eye must be detected");
+        let re = face_feat.right_eye.expect("right eye must be detected");
+        let mb = face_feat.mouth_box.expect("thin smile mouth_box must be detected");
+        assert!(
+            face_feat.eye_tilt_deg > 6.0 && face_feat.eye_tilt_deg < 28.0,
+            "tilted face should report positive tilt ~16°, got {:.2}",
+            face_feat.eye_tilt_deg
+        );
+        let lcy = 0.5 * (le[1] + le[3]) as f32;
+        let rcy = 0.5 * (re[1] + re[3]) as f32;
+        assert!(rcy > lcy + 12.0, "right eye should be lower than left eye under +16° tilt");
+        let mcx = 0.5 * (mb[0] + mb[2]) as f32;
+        let mcy = 0.5 * (mb[1] + mb[3]) as f32;
+        // 旋转后局部 (0, 82) 在画布约 (640 - 82*sin16°, 470 + 82*cos16°) ≈ (617, 549)
+        assert!(
+            (mcx - 617.0).abs() < 42.0 && (mcy - 549.0).abs() < 42.0,
+            "mouth_box center ({:.1}, {:.1}) should lock onto tilted thin smile line ~(617, 549)",
+            mcx,
+            mcy
+        );
+
+        let mut draft = compile_cel_draft(&canvas, &DraftOptions::default());
+        draft.face = Some(face_feat);
+        let guide = build_face_guidance(&draft);
+        assert!(guide.feature_rois.iter().all(|r| r.weight_mul <= 110.0 && r.min_prim_px >= 10.0));
+        assert!(guide.feature_rois.iter().any(|r| r.name == "left_eye" && (60.0..=110.0).contains(&r.weight_mul)));
+        assert!(guide.feature_rois.iter().any(|r| r.name == "mouth" && (45.0..=78.0).contains(&r.weight_mul)));
+
+        // 2. 蒙眼带防幻觉：纯黑蒙眼横跨上半脸绝不可误报双眼
+        let mut bf_canvas = RgbaImage::from_pixel(1280, 960, Rgba([244, 247, 252, 255]));
+        for y in 220..740u32 {
+            for x in 420..860u32 {
+                bf_canvas.put_pixel(x, y, Rgba([248, 226, 214, 255]));
+            }
+        }
+        for y in 360..460u32 {
+            for x in 410..870u32 {
+                bf_canvas.put_pixel(x, y, Rgba([24, 28, 32, 255]));
+            }
+        }
+        for x in 605..675u32 {
+            for y in 580..585u32 {
+                bf_canvas.put_pixel(x, y, Rgba([165, 65, 70, 255]));
+            }
+        }
+        if let Some(bf_feat) = detect_face_features_pure_rust(&bf_canvas, &fg_mask, [0, 0, 1280, 960]) {
+            assert!(
+                bf_feat.left_eye.is_none() && bf_feat.right_eye.is_none(),
+                "blindfolded dark band must NEVER hallucinate eyes: {:?}",
+                bf_feat
+            );
+        }
+
+        // 3. 无特征纯色剪影防幻觉
+        let mut sil_canvas = RgbaImage::from_pixel(1280, 960, Rgba([244, 247, 252, 255]));
+        for y in 240..720u32 {
+            for x in 440..840u32 {
+                sil_canvas.put_pixel(x, y, Rgba([248, 228, 216, 255]));
+            }
+        }
+        fg_mask.fill(255);
+        assert!(
+            detect_face_features_pure_rust(&sil_canvas, &fg_mask, [0, 0, 1280, 960]).is_none(),
+            "featureless silhouette must not hallucinate face/eyes"
+        );
+    }
+
+    #[test]
+    fn test_hrnet_blindfold_gate_clears_eyes_and_keeps_mouth() {
+        // P1-2 回归校验：模拟 HRNet ONNX 在蒙眼图（如五条悟眼罩）输出高置信度左右眼坐标时，
+        // apply_hrnet_blindfold_gate 必须清空 left_eye / right_eye 为 None，同时保留 face_box 与 mouth_box。
+        let mut bf_canvas = RgbaImage::from_pixel(1280, 960, Rgba([244, 247, 252, 255]));
+        let fg_mask = vec![255u8; 1280 * 960];
+        for y in 200..740u32 {
+            for x in 420..860u32 {
+                bf_canvas.put_pixel(x, y, Rgba([248, 226, 214, 255]));
+            }
+        }
+        // 横贯双眼的纯黑蒙眼带
+        for y in 360..460u32 {
+            for x in 410..870u32 {
+                bf_canvas.put_pixel(x, y, Rgba([24, 28, 32, 255]));
+            }
+        }
+        // 微笑嘴部
+        for x in 600..680u32 {
+            for y in 578..583u32 {
+                bf_canvas.put_pixel(x, y, Rgba([150, 62, 66, 255]));
+            }
+        }
+
+        let mut hrnet_bf = FaceFeatures {
+            face_box: [420, 220, 860, 740],
+            left_eye: Some([485, 375, 585, 445]),
+            right_eye: Some([695, 375, 795, 445]),
+            mouth_box: Some([590, 550, 690, 610]),
+            nose_pt: Some([640.0, 495.0]),
+            eye_tilt_deg: 0.0,
+            source: "hrnet_onnx".to_string(),
+        };
+        depth_planner::apply_hrnet_blindfold_gate(&bf_canvas, &fg_mask, &mut hrnet_bf);
+        assert!(hrnet_bf.left_eye.is_none(), "hrnet blindfold gate must clear left_eye");
+        assert!(hrnet_bf.right_eye.is_none(), "hrnet blindfold gate must clear right_eye");
+        assert!(hrnet_bf.mouth_box.is_some(), "hrnet blindfold gate must preserve mouth_box");
+
+        // 睁眼对照组：真实眼白 + 深色虹膜/瞳孔 + 肤色鼻梁不可被误拦截
+        let mut open_canvas = RgbaImage::from_pixel(1280, 960, Rgba([244, 247, 252, 255]));
+        for y in 200..740u32 {
+            for x in 420..860u32 {
+                open_canvas.put_pixel(x, y, Rgba([248, 226, 214, 255]));
+            }
+        }
+        for &(ecx, ecy) in &[(535i32, 410i32), (745i32, 410i32)] {
+            for dy in -22i32..=22 {
+                for dx in -32i32..=32 {
+                    if (dx as f32 / 32.0).powi(2) + (dy as f32 / 22.0).powi(2) <= 1.0 {
+                        open_canvas.put_pixel((ecx + dx) as u32, (ecy + dy) as u32, Rgba([250, 252, 255, 255]));
+                    }
+                    if dx * dx + dy * dy <= 16 * 16 {
+                        open_canvas.put_pixel((ecx + dx) as u32, (ecy + dy) as u32, Rgba([32, 92, 168, 255]));
+                    }
+                    if dx * dx + dy * dy <= 7 * 7 {
+                        open_canvas.put_pixel((ecx + dx) as u32, (ecy + dy) as u32, Rgba([20, 24, 28, 255]));
+                    }
+                }
+            }
+        }
+        let mut hrnet_open = FaceFeatures {
+            face_box: [420, 220, 860, 740],
+            left_eye: Some([485, 375, 585, 445]),
+            right_eye: Some([695, 375, 795, 445]),
+            mouth_box: Some([590, 550, 690, 610]),
+            nose_pt: Some([640.0, 495.0]),
+            eye_tilt_deg: 0.0,
+            source: "hrnet_onnx".to_string(),
+        };
+        depth_planner::apply_hrnet_blindfold_gate(&open_canvas, &fg_mask, &mut hrnet_open);
+        assert!(hrnet_open.left_eye.is_some(), "open eye must NOT be cleared by blindfold gate");
+        assert!(hrnet_open.right_eye.is_some(), "open eye must NOT be cleared by blindfold gate");
+    }
+
+    #[test]
+    fn test_face_box_neck_corridor_no_rectangular_lineart_artifact() {
+        // 验证均匀肤色跨越 face_box / neck_corridor 矩形边界时，Step 6.2 绝不写入 1px 人工矩形框线稿
+        let mut img = RgbaImage::from_pixel(400, 300, Rgba([28, 65, 110, 255]));
+        // 宽广连续无描边暖肤脸+颈+胸（故意宽于 face_box 与 neck_corridor，确保皮肤跨越矩形人工边）
+        for y in 40..280 {
+            for x in 105..295 {
+                img.put_pixel(x, y, Rgba([248, 228, 214, 255]));
+            }
+        }
+        // 双眼确保触发人脸锚点
+        for y in 95..118 {
+            for x in 155..178 {
+                img.put_pixel(x, y, Rgba([25, 38, 74, 255]));
+            }
+            for x in 222..245 {
+                img.put_pixel(x, y, Rgba([25, 38, 74, 255]));
+            }
+        }
+        let mut opts = DraftOptions::default();
+        opts.compose.bg_mode = BgMode::Keep;
+        opts.compose.layout = LayoutMode::Fit;
+        opts.compose.right_margin = 0.0;
+        let draft = compile_cel_draft(&img, &opts);
+        let f = draft.face.as_ref().expect("face must be detected");
+        let [fx0, fy0, fx1, fy1] = f.face_box;
+        let fw = fx1.saturating_sub(fx0);
+        let fh = fy1.saturating_sub(fy0);
+        let ny1 = (fy1 + (fh * 72) / 100).min(959);
+        let nx0 = fx0 + fw / 10;
+        let nx1 = fx1.saturating_sub(fw / 10);
+
+        // 检查 face_box 与 neck_corridor 矩形边缘上原图为均匀暖肤的区域，绝不可出现 lineart_mask >= 120
+        let mut checked_skin_border = 0usize;
+        let mut false_rect_line = 0usize;
+        for &(x_line, y_range_start, y_range_end) in &[(fx0, fy0, fy1), (fx1, fy0, fy1), (nx0, fy1, ny1), (nx1, fy1, ny1)] {
+            for py in y_range_start..y_range_end {
+                for px in x_line.saturating_sub(1)..=(x_line + 1).min(1279) {
+                    let p = draft.canvas_rgba.get_pixel(px, py).0;
+                    if p[0] >= 240 && p[1] >= 218 && p[2] >= 200 && p[0] as i32 - p[2] as i32 >= 20 {
+                        checked_skin_border += 1;
+                        if draft.lineart_mask[(py as usize) * 1280 + (px as usize)] >= 120 {
+                            false_rect_line += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for &(y_line, x_range_start, x_range_end) in &[(fy1, fx0, fx1), (ny1, nx0, nx1)] {
+            for px in x_range_start..x_range_end {
+                for py in y_line.saturating_sub(1)..=(y_line + 1).min(959) {
+                    let p = draft.canvas_rgba.get_pixel(px, py).0;
+                    if p[0] >= 240 && p[1] >= 218 && p[2] >= 200 && p[0] as i32 - p[2] as i32 >= 20 {
+                        checked_skin_border += 1;
+                        if draft.lineart_mask[(py as usize) * 1280 + (px as usize)] >= 120 {
+                            false_rect_line += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked_skin_border >= 50, "expected uniform skin crossing face/neck boundary");
+        assert_eq!(
+            false_rect_line, 0,
+            "uniform skin crossing face_box/neck_corridor boundary must NEVER write 1px lineart box"
+        );
+    }
+
+    #[test]
+    fn test_hrnet_closed_eyes_and_sclera_gate() {
+        // 1. 构造闭眼 >< 暖浅桃肤脸庞（无眼白、无彩色虹膜、仅细斜暗线 ><）：
+        //    模拟 HRNet ONNX 给出左右眼框，apply_hrnet_blindfold_gate 必须清空双眼为 None
+        let mut closed_canvas = RgbaImage::from_pixel(1280, 960, Rgba([244, 247, 252, 255]));
+        let fg_mask = vec![255u8; 1280 * 960];
+        for y in 200..740u32 {
+            for x in 400..880u32 {
+                closed_canvas.put_pixel(x, y, Rgba([250, 232, 222, 255]));
+            }
+        }
+        // 左眼 '>' 与右眼 '<' 细暗线（仅 2px 线宽）
+        for t in -16i32..=16i32 {
+            let ly = (410 + t) as u32;
+            let lx = (545 - t.abs()) as u32;
+            for dx in 0..3u32 {
+                closed_canvas.put_pixel(lx + dx, ly, Rgba([58, 36, 34, 255]));
+            }
+            let rx = (735 + t.abs()) as u32;
+            for dx in 0..3u32 {
+                closed_canvas.put_pixel(rx + dx, ly, Rgba([58, 36, 34, 255]));
+            }
+        }
+        // 微笑嘴部
+        for x in 600..680u32 {
+            for y in 578..582u32 {
+                closed_canvas.put_pixel(x, y, Rgba([150, 62, 66, 255]));
+            }
+        }
+
+        let mut hrnet_closed = FaceFeatures {
+            face_box: [400, 200, 880, 740],
+            left_eye: Some([490, 375, 580, 445]),
+            right_eye: Some([700, 375, 790, 445]),
+            mouth_box: Some([590, 550, 690, 610]),
+            nose_pt: Some([640.0, 495.0]),
+            eye_tilt_deg: 0.0,
+            source: "hrnet_onnx".to_string(),
+        };
+        depth_planner::apply_hrnet_blindfold_gate(&closed_canvas, &fg_mask, &mut hrnet_closed);
+        assert!(hrnet_closed.left_eye.is_none(), ">< closed left_eye must be cleared");
+        assert!(hrnet_closed.right_eye.is_none(), ">< closed right_eye must be cleared");
+        assert!(hrnet_closed.mouth_box.is_some(), ">< closed eyes must preserve mouth_box");
+
+        // 2. 验证严紧后的 is_eye_sclera 绝不把暖浅桃肤色误归为 HairBase / 眼白竖带
+        let mut opts = DraftOptions::default();
+        opts.compose.bg_mode = BgMode::Keep;
+        opts.compose.layout = LayoutMode::Fit;
+        opts.compose.right_margin = 0.0;
+        let draft = compile_cel_draft(&closed_canvas, &opts);
+        let false_white_in_face: usize = draft
+            .regions
+            .iter()
+            .filter(|r| {
+                r.slot == zx_core::palette::ColorSlot::HairBase
+                    && r.bbox[0] >= 440
+                    && r.bbox[2] <= 840
+                    && r.bbox[1] >= 260
+                    && r.bbox[3] <= 660
+            })
+            .map(|r| r.area)
+            .sum();
+        assert_eq!(false_white_in_face, 0, "warm fair skin near closed eyes must not turn into white strips");
+    }
+
+    #[test]
+    fn test_has_open_eye_evidence_rejects_2_ellipse_silhouette_and_keeps_real_eye() {
+        // 1. 构造无五官 2-ellipse 剪影（浅白灰背景 [245,248,252] + 深蓝大椭圆 [24,68,118] + 桃色椭圆 [244,224,214]）：
+        //    模拟 hrnet_onnx 幻觉框落在“白背景 vs 深蓝头发外边缘”上，has_open_eye_evidence 必须返回 false
+        let mut sil = RgbaImage::from_pixel(1280, 960, Rgba([245, 248, 252, 255]));
+        let fg_mask = vec![255u8; 1280 * 960];
+        for y in 80..880i32 {
+            for x in 280..1000i32 {
+                let dx = (x - 640) as f32 / 310.0;
+                let dy = (y - 500) as f32 / 370.0;
+                if dx * dx + dy * dy <= 1.0 {
+                    sil.put_pixel(x as u32, y as u32, Rgba([24, 68, 118, 255]));
+                }
+                let hdx = (x - 640) as f32 / 192.0;
+                let hdy = (y - 390) as f32 / 216.0;
+                if hdx * hdx + hdy * hdy <= 1.0 {
+                    sil.put_pixel(x as u32, y as u32, Rgba([244, 224, 214, 255]));
+                }
+            }
+        }
+        // 幻觉框 1：跨越上部深蓝头发与外部白背景（白背景=假眼白，深蓝头发=假虹膜）
+        assert!(
+            !depth_planner::has_open_eye_evidence(&sil, &fg_mask, [520, 100, 630, 190]),
+            "outer hair-vs-white-bg border box must be rejected by skin enclosure gate"
+        );
+        // 幻觉框 2：跨越侧边深蓝头发与外部白背景
+        assert!(
+            !depth_planner::has_open_eye_evidence(&sil, &fg_mask, [295, 360, 405, 450]),
+            "side hair-vs-white-bg border box must be rejected"
+        );
+
+        // 2. 真眼对照组：桃色面部内的真实睁眼（含眼白+蓝色虹膜+深瞳孔+下方暖肤包围）必须稳健返回 true
+        let mut real_eye = RgbaImage::from_pixel(1280, 960, Rgba([245, 248, 252, 255]));
+        for y in 200..740u32 {
+            for x in 420..860u32 {
+                real_eye.put_pixel(x, y, Rgba([248, 226, 214, 255]));
+            }
+        }
+        for dy in -22i32..=22 {
+            for dx in -32i32..=32 {
+                if (dx as f32 / 32.0).powi(2) + (dy as f32 / 22.0).powi(2) <= 1.0 {
+                    real_eye.put_pixel((535 + dx) as u32, (410 + dy) as u32, Rgba([250, 252, 255, 255]));
+                }
+                if dx * dx + dy * dy <= 16 * 16 {
+                    real_eye.put_pixel((535 + dx) as u32, (410 + dy) as u32, Rgba([32, 92, 168, 255]));
+                }
+                if dx * dx + dy * dy <= 7 * 7 {
+                    real_eye.put_pixel((535 + dx) as u32, (410 + dy) as u32, Rgba([20, 24, 28, 255]));
+                }
+            }
+        }
+        assert!(
+            depth_planner::has_open_eye_evidence(&real_eye, &fg_mask, [485, 375, 585, 445]),
+            "real open eye surrounded by skin must return true"
+        );
+
+        // 3. 完整 compile_cel_draft 对抗探针原图（640x480 2-ellipse 剪影 + Keep + Fit），确保 hrnet_onnx 路径下也绝不误报眼睛！
+        let mut smooth_img = RgbaImage::from_pixel(640, 480, Rgba([245, 248, 252, 255]));
+        for y in 40..440i32 {
+            for x in 140..500i32 {
+                let dx = (x - 320) as f64 / 155.0;
+                let dy = (y - 250) as f64 / 185.0;
+                if dx * dx + dy * dy <= 1.0 {
+                    smooth_img.put_pixel(x as u32, y as u32, Rgba([24, 68, 118, 255]));
+                }
+                let hdx = (x - 320) as f64 / 96.0;
+                let hdy = (y - 195) as f64 / 108.0;
+                if hdx * hdx + hdy * hdy <= 1.0 {
+                    smooth_img.put_pixel(x as u32, y as u32, Rgba([244, 224, 214, 255]));
+                }
+            }
+        }
+        let mut dopts = DraftOptions::default();
+        dopts.compose.bg_mode = BgMode::Keep;
+        dopts.compose.layout = LayoutMode::Fit;
+        dopts.compose.right_margin = 0.0;
+        let sdraft = compile_cel_draft(&smooth_img, &dopts);
+        if let Some(ref sf) = sdraft.face {
+            assert!(
+                sf.left_eye.is_none() && sf.right_eye.is_none(),
+                "2-ellipse silhouette full compile_cel_draft must report no eyes, got {:?}",
+                sf
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn verify_real_pure_rust_ms1() {
+        use std::path::Path;
+        let cases: &[(&str, &str, BgMode, LayoutMode, bool)] = &[
+            (
+                "0ebf15fc",
+                r"C:\Users\34535\.gemini\antigravity\brain\2fdd3dfd-d020-4693-a9c8-aee44e73fc41\.user_uploaded\media_1798621316483_0ebf15fc.jpg",
+                BgMode::Keep,
+                LayoutMode::Fit,
+                true,
+            ),
+            (
+                "21ad9f66",
+                r"C:\Users\34535\.gemini\antigravity\brain\2fdd3dfd-d020-4693-a9c8-aee44e73fc41\.user_uploaded\media_1798618601595_21ad9f66.jpg",
+                BgMode::Keep,
+                LayoutMode::Fit,
+                true,
+            ),
+            (
+                "4cb56b46",
+                r"C:\Users\34535\.gemini\antigravity\brain\2fdd3dfd-d020-4693-a9c8-aee44e73fc41\.user_uploaded\media_1798550418242_4cb56b46.jpg",
+                BgMode::Transparent,
+                LayoutMode::Center,
+                true,
+            ),
+            (
+                "d619d6e9",
+                r"C:\Users\34535\.gemini\antigravity\brain\2fdd3dfd-d020-4693-a9c8-aee44e73fc41\.user_uploaded\media_1798552588723_d619d6e9.jpg",
+                BgMode::Transparent,
+                LayoutMode::Center,
+                true,
+            ),
+            (
+                "76f5d2fe_closed",
+                r"C:\Users\34535\.gemini\antigravity\brain\2fdd3dfd-d020-4693-a9c8-aee44e73fc41\.user_uploaded\media_1798618035368_76f5d2fe.jpg",
+                BgMode::Keep,
+                LayoutMode::Fit,
+                false,
+            ),
+        ];
+
+        for &(tag, path, bg_mode, layout, expect_features) in cases {
+            let p = Path::new(path);
+            if !p.is_file() {
+                continue;
+            }
+            let img = image::open(p).unwrap().to_rgba8();
+            let mut cfg = ComposeConfig::default();
+            cfg.bg_mode = bg_mode;
+            cfg.layout = layout;
+            cfg.right_margin = 0.0;
+            let mat = extract_foreground_and_compose(&img, &cfg, None);
+            let feat = detect_face_features_pure_rust(&mat.canvas_rgba, &mat.fg_mask, mat.fg_bbox);
+            println!("[PURE_RUST_FACE {tag}] {:?}", feat);
+            if expect_features {
+                let f = feat.expect("must detect face");
+                assert!(f.left_eye.is_some() && f.right_eye.is_some(), "{tag} missing eye(s): {:?}", f);
+                assert!(f.mouth_box.is_some(), "{tag} missing mouth: {:?}", f);
+
+                let mut dopts = DraftOptions::default();
+                dopts.compose.bg_mode = bg_mode;
+                dopts.compose.layout = layout;
+                dopts.compose.right_margin = 0.0;
+                let draft = compile_cel_draft(&img, &dopts);
+                let mut skin_bbox = [u32::MAX, u32::MAX, 0u32, 0u32];
+                let mut skin_top_idx = None;
+                let mut skin_top_area = 0usize;
+                for r in &draft.regions {
+                    if matches!(r.slot, zx_core::palette::ColorSlot::Skin | zx_core::palette::ColorSlot::SkinShadow) {
+                        skin_bbox[0] = skin_bbox[0].min(r.bbox[0]);
+                        skin_bbox[1] = skin_bbox[1].min(r.bbox[1]);
+                        skin_bbox[2] = skin_bbox[2].max(r.bbox[2]);
+                        skin_bbox[3] = skin_bbox[3].max(r.bbox[3]);
+                        if r.slot == zx_core::palette::ColorSlot::Skin && r.area > skin_top_area {
+                            skin_top_area = r.area;
+                            skin_top_idx = Some(draft.recipes[r.recipe_idx].base_idx);
+                        }
+                        assert_ne!(draft.recipes[r.recipe_idx].base_idx, 5, "{tag} skin has 5 灰绿");
+                    }
+                }
+                println!("[PURE_RUST_SKIN {tag}] skin_base={:?}, skin_bbox={:?}, face_box={:?}", skin_top_idx, skin_bbox, f.face_box);
+                assert_eq!(skin_top_idx, Some(17), "{tag} fair skin must anchor to 17 (象牙白)");
+                // 同步验证完整 compile_cel_draft（含已探测到的 hrnet_onnx 门控）不会误杀 4 张主力睁眼图，且扩展人脸区无 5 灰绿脏块
+                let df = draft.face.as_ref().expect("full compile_cel_draft must detect face");
+                assert!(
+                    df.left_eye.is_some() && df.right_eye.is_some(),
+                    "{tag} full compile_cel_draft (with hrnet gate) lost open eye(s): {:?}",
+                    df
+                );
+                let [fx0, fy0, fx1, fy1] = df.face_box;
+                let mut sage_in_face_px = 0usize;
+                for y in fy0.saturating_sub(16)..(fy1 + 16).min(960) {
+                    for x in fx0.saturating_sub(16)..(fx1 + 16).min(1280) {
+                        let rid = draft.label_map[(y as usize) * 1280 + (x as usize)];
+                        if rid >= 0 {
+                            let reg = &draft.regions[rid as usize];
+                            if draft.recipes[reg.recipe_idx].base_idx == 5 && !reg.is_bg_band {
+                                sage_in_face_px += 1;
+                            }
+                        }
+                    }
+                }
+                assert_eq!(sage_in_face_px, 0, "{tag} expanded face_box must have zero 5 (灰绿) contamination");
+            } else {
+                if let Some(ref f) = feat {
+                    assert!(
+                        f.left_eye.is_none() && f.right_eye.is_none(),
+                        "{tag} (closed eyes) pure rust must NOT hallucinate open eyes: {:?}",
+                        f
+                    );
+                }
+                let mut dopts = DraftOptions::default();
+                dopts.compose.bg_mode = bg_mode;
+                dopts.compose.layout = layout;
+                dopts.compose.right_margin = 0.0;
+                let draft = compile_cel_draft(&img, &dopts);
+                if let Some(ref df) = draft.face {
+                    assert!(
+                        df.left_eye.is_none() && df.right_eye.is_none(),
+                        "{tag} (closed eyes) full compile_cel_draft (hrnet gate) must NOT hallucinate open eyes: {:?}",
+                        df
+                    );
+                }
+            }
+        }
     }
 
     #[test]

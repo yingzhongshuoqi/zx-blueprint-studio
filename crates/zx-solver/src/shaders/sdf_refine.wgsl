@@ -486,9 +486,15 @@ fn eval_grad(
             err_q = pred_q - tgt.w;
             pix_loss = pix_loss + err_q * err_q;
         }
+        // 轻量局部亚像素边界带宽平滑正则（C1 连续：cov=0/1 导数为 0，零跨线程组共享状态）
+        let in_band = m > 1e-5 && cov > 0.0 && cov < 1.0 && w > 0.0;
+        if (in_band) {
+            let c1 = cov * (1.0 - cov);
+            pix_loss = pix_loss + 16.0 * c1 * c1;
+        }
         g5 = w * pix_loss;
 
-        if (m > 1e-5 && cov > 0.0 && cov < 1.0 && w > 0.0) {
+        if (in_band) {
             var dL_dcov = 2.0 * c.alpha * m * (
                 err_r * (c.pr - und.x)
                 + err_g * (c.pg - und.y)
@@ -497,6 +503,7 @@ fn eval_grad(
             if (u.transparent_mode != 0u) {
                 dL_dcov = dL_dcov - 2.0 * c.alpha * m * err_q * und.w;
             }
+            dL_dcov = dL_dcov + 32.0 * cov * (1.0 - cov) * (1.0 - 2.0 * cov);
             let dL_dd = w * dL_dcov * (-1.0 / eps);
 
             let d_xy: f32 = 0.25;

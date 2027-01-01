@@ -257,9 +257,10 @@ fn palette_match_score(
 
     // 1. 彻底根除 5 灰绿 (364329) 错色光环：
     //    B >= G - 2 && L* >= 82.0 && C* <= 22.0 时严禁映射为 5 灰绿（中性冷金属灰除外）；
+    //    当检测到白发 (has_white) 且非真正偏绿时，严禁发影滑入 5 灰绿，优先交由 11 藏蓝 / 10 碧青 / 18 烟灰承接；
     //    仅真正偏绿 (G >= B + 2 && a* <= -4.0) 或中性冷金属灰 (L* ∈ [45, 84.5), C* <= 10.5) 才允许 5 灰绿。
     if cand_idx == 5 {
-        if is_cool_white_ice_zone {
+        if is_cool_white_ice_zone || (has_white && !is_really_green) {
             score += 10_000.0;
         } else if !is_really_green && !is_neutral_metal_gray {
             score += 1_800.0;
@@ -286,6 +287,13 @@ fn palette_match_score(
                     score += 1_800.0;
                 } else if cand_lab[2] > 2.0 {
                     score += 800.0;
+                }
+            } else if has_white && b_i >= g_i + 1 && target_lab[2] <= -4.5 {
+                // 白发中灰蓝冷影 -> 首选 10 碧青 / 11 藏蓝，严禁漂白回 17 象牙白
+                if cand_idx == 17 {
+                    score += 1_200.0;
+                } else if cand_lab[2] > 2.0 {
+                    score += 700.0;
                 }
             } else if target_c < 12.0 {
                 // 低饱和冷灰发影 -> 18 烟灰；中性冷金属灰 (L* < 84.5) 禁止漂白成 17 象牙白
@@ -1247,7 +1255,7 @@ fn build_canonical_recipes(
         (0usize, 0)
     };
 
-    // 肤色槽：当检测到白发/白色外框且 skin_glaze_a == 0 时，严禁落入 17 (象牙白)！
+    // 肤色槽：按面色温与亮度锚定真实肤色（白皙肌锚定 17 象牙白，并与独立白发槽通过 recipe_idx 严格隔离）
     let skin_recipe_idx = recipes.len();
     if skin_glaze_a >= 4 {
         let eff = blend_rgb_over(PALETTE_RGB[17], PALETTE_RGB[skin_glaze_c2], skin_glaze_a);
@@ -1273,19 +1281,21 @@ fn build_canonical_recipes(
             let warm_bias = mrgb[0] as i32 - mrgb[2] as i32;
             let green_bias = mrgb[1] as i32 - mrgb[2] as i32;
             let rosy_bias = mrgb[0] as i32 - mrgb[1] as i32;
-            let max_c = mrgb[0].max(mrgb[1]).max(mrgb[2]) as f32;
-            let min_c = mrgb[0].min(mrgb[1]).min(mrgb[2]) as f32;
-            let sat_hsv = if max_c > 0.0 { (max_c - min_c) / max_c } else { 0.0 };
 
-            // 通透浅桃/白皙肤色（如 21ad9f66 [251,233,220]）一律保留 17 象牙白，彻底杜绝柠檬黄脸！
-            // 仅真正高黄度小麦/暗黄肌才用 12 米黄，偏红粉肌用 0 樱粉。
-            if (skin_lum_mean >= 224.0 && sat_hsv <= 0.16 && green_bias <= 18)
-                || (skin_lum_mean >= 220.0 && warm_bias <= 24 && green_bias <= 18)
+            // 高亮低黄绿白皙肌（覆盖 0ebf15fc, 21ad9f66, 4cb56b46 浅桃白肌）一律优先锚定 17 象牙白 (364341)，
+            // 彻底消除柠檬蜡黄脸（禁止落入 12 米黄）；
+            // 仅显著偏黄暗小麦肌选用 12 米黄 (364336)，显著偏红肌选用 0 樱粉 (354530)。
+            if skin_lum_mean >= 216.0
+                && green_bias <= 18
+                && !(warm_bias > 34 && skin_lum_mean < 222.0)
             {
                 17usize
-            } else if rosy_bias >= 20 {
+            } else if rosy_bias >= 20 && green_bias <= 18 {
                 0usize
-            } else if skin_lum_mean < 216.0 || (green_bias >= 20 && mrgb[2] < 195) || warm_bias > 28 {
+            } else if green_bias > 18
+                || (warm_bias > 34 && skin_lum_mean < 222.0)
+                || skin_lum_mean < 216.0
+            {
                 12usize
             } else {
                 17usize
@@ -1304,7 +1314,7 @@ fn build_canonical_recipes(
         });
     }
 
-    // 脸侧阴影纯实色分面（固定在樱粉 354530 / 米黄 364336 之间择优，绝不与白发坍缩）
+    // 脸侧阴影纯实色分面（严禁 5 灰绿；按面色温择优 0 樱粉 / 4 栗褐 / 12 米黄，绝不与白发坍缩）
     let skin_shadow_recipe_idx = recipes.len();
     let shadow_base_idx = if recipes[skin_recipe_idx].base_idx == 12 {
         0usize
@@ -1316,10 +1326,16 @@ fn build_canonical_recipes(
             (skin_shadow_sg / skin_shadow_cnt) as u8,
             (skin_shadow_sb / skin_shadow_cnt) as u8,
         ];
+        let s_green = srgb[1] as i32 - srgb[2] as i32;
+        let s_warm = srgb[0] as i32 - srgb[2] as i32;
         let slab = rgb_to_lab(srgb);
         let d_pink = lab_dist_sq(slab, rgb_to_lab(PALETTE_RGB[0]));
         let d_cream = lab_dist_sq(slab, rgb_to_lab(PALETTE_RGB[12]));
-        if d_pink <= d_cream { 0usize } else { 12usize }
+        if (s_green > 18 || s_warm > 34) && d_cream + 80.0 < d_pink {
+            12usize
+        } else {
+            0usize
+        }
     } else {
         0usize
     };
@@ -1900,15 +1916,12 @@ pub fn compile_cel_draft_with_unify(
     let recipe_labs: Vec<[f32; 3]> = recipes.iter().map(|r| rgb_to_lab(r.rgb)).collect();
     let fbox = face.as_ref().map(|f| f.face_box);
     let mbox = face.as_ref().and_then(|f| f.mouth_box);
-    let face_neck_box = fbox.map(|[fx0, fy0, fx1, fy1]| {
-        let fw = fx1.saturating_sub(fx0);
-        let fh = fy1.saturating_sub(fy0);
-        [
-            fx0.saturating_sub(fw / 8),
-            fy0,
-            (fx1 + fw / 8).min(CANVAS_W),
-            (fy1 + (fh * 85) / 100).min(CANVAS_H),
-        ]
+    let skin_has_non_skin_alt = recipes.iter().enumerate().any(|(rj, r)| {
+        rj != lineart_rec_idx
+            && rj != skin_rec_idx
+            && rj != skin_shadow_rec_idx
+            && !r.is_shared_skin_glaze
+            && r.base_idx == recipes[skin_rec_idx].base_idx
     });
 
     let mut pixel_recipe: Vec<i32> = (0..n)
@@ -1944,30 +1957,61 @@ pub fn compile_cel_draft_with_unify(
             let lum = 0.299 * r + 0.587 * g + 0.114 * b;
             let sat = r.max(g).max(b) - r.min(g).min(b);
 
-            // 脸/颈/手部统一皮肤判定（取消 face_neck_box 内外双标，彻底消除鲸鱼娘右手半白半黄割裂）：
+            // 严格围绕 face_box 与颈部连通区收紧皮肤色槽：
             // - 垂落冷白头发保持在 ivory_rec_idx；
-            // - 低饱和暖白/粉肤色统一归入 skin_rec_idx（脸侧/腮红暗部归入 skin_shadow_rec_idx）。
+            // - 仅脸框与颈肩走廊内低饱和暖白/粉肤色归入 skin_rec_idx / skin_shadow_rec_idx，
+            //   严禁将背景或大面积服饰暖色误标为 Skin！
             let is_cool_white_hair = lum >= 230.0 && b >= r - 1.5 && sat <= 18.0;
-            let in_face_neck = face_neck_box
-                .map(|[nx0, ny0, nx1, ny1]| x >= nx0 && x < nx1 && y >= ny0 && y < ny1)
-                .unwrap_or(false);
             let in_face_core = fbox
                 .map(|[fx0, fy0, fx1, fy1]| x >= fx0 && x < fx1 && y >= fy0 && y < fy1)
                 .unwrap_or(false);
-            let near_fg_border = false;
+            let in_neck_corridor = fbox
+                .map(|[fx0, fy0, fx1, fy1]| {
+                    let fw = fx1.saturating_sub(fx0);
+                    let fh = fy1.saturating_sub(fy0);
+                    x >= fx0 + fw / 10
+                        && x < fx1.saturating_sub(fw / 10)
+                        && y >= fy1
+                        && y < (fy1 + (fh * 72) / 100).min(CANVAS_H)
+                })
+                .unwrap_or(false);
+            let in_face_neck = in_face_core || in_neck_corridor;
+            let in_eye_box = face
+                .as_ref()
+                .map(|f| {
+                    [f.left_eye, f.right_eye]
+                        .into_iter()
+                        .flatten()
+                        .any(|[ex0, ey0, ex1, ey1]| x >= ex0 && x < ex1 && y >= ey0 && y < ey1)
+                })
+                .unwrap_or(false);
+            // 眼白必须是真正的冷/中性纯白，绝不误吞闭眼周围的暖浅桃肤色 (r > b + 2.0)
+            let is_eye_sclera = in_eye_box
+                && lum >= 232.0
+                && sat <= 12.0
+                && b >= r - 1.5
+                && (r - g).abs() <= 8.0;
+            // 在 eye_box 内仅排除眼白与深瞳孔/暗线，允许外扩边缘的正常暖肤像素保留归属 skin_rec_idx，
+            // 彻底消除 eye_box 矩形边界上的人工“眼镜框”错色接缝！
+            let eye_allows_skin = !in_eye_box
+                || (!is_eye_sclera
+                    && lum >= skin_shadow_lum_thresh.max(175.0)
+                    && (r - g) < 22.0);
             if !is_cool_white_hair
+                && !is_eye_sclera
                 && thin_ridge_mask[i] < 32
-                && !near_fg_border
-                && lum >= 175.0
-                && r >= b + 2.5
-                && sat <= 68.0
-                && (r - g) < 28.0
-                && (in_face_neck
-                    || (recipes[skin_rec_idx].base_idx != 17
-                        && lab_dist_sq(lab, recipe_labs[skin_rec_idx])
-                            <= lab_dist_sq(lab, recipe_labs[ivory_rec_idx]) + 60.0))
+                && in_face_neck
+                && eye_allows_skin
+                && ((lum >= 175.0 && r >= b + 2.5 && sat <= 68.0 && (r - g) < 28.0)
+                    || (!in_eye_box
+                        && in_face_core
+                        && lum >= 140.0
+                        && lum < skin_shadow_lum_thresh
+                        && r >= b
+                        && sat <= 72.0
+                        && (r - g) < 32.0))
             {
-                if in_face_neck
+                if !in_eye_box
                     && ((!in_face_core && r >= 200.0 && (r - g) >= 20.0 && lum <= 228.0)
                         || lum < skin_shadow_lum_thresh
                         || (r - g) >= 22.0)
@@ -1976,18 +2020,43 @@ pub fn compile_cel_draft_with_unify(
                 }
                 return skin_rec_idx as i32;
             }
-            if in_face_neck && is_cool_white_hair && thin_ridge_mask[i] < 32 {
+            if in_face_neck && (is_cool_white_hair || is_eye_sclera) && thin_ridge_mask[i] < 32 {
                 return ivory_rec_idx as i32;
             }
 
+            let in_expanded_face_neck = fbox
+                .map(|[fx0, fy0, fx1, fy1]| {
+                    let fw = fx1.saturating_sub(fx0);
+                    let fh = fy1.saturating_sub(fy0);
+                    let in_exp_face = x >= fx0.saturating_sub(16)
+                        && x < (fx1 + 16).min(CANVAS_W)
+                        && y >= fy0.saturating_sub(16)
+                        && y < (fy1 + 16).min(CANVAS_H);
+                    let in_neck = x >= fx0 + fw / 10
+                        && x < fx1.saturating_sub(fw / 10)
+                        && y >= fy1
+                        && y < (fy1 + (fh * 72) / 100).min(CANVAS_H);
+                    in_exp_face || in_neck
+                })
+                .unwrap_or(false);
+            let is_saturated_green = (g - r) >= 16.0 && (g - b) >= 14.0 && g >= 75.0;
             let mut best_r = solid_lineart_rec_idx;
             let mut best_d = f32::MAX;
             for (ri, &rlab) in recipe_labs.iter().enumerate() {
-                // 非线稿像素绝不归入 lineart_rec_idx；SkinShadow 专属槽不外溢到无关衣物
+                // 非线稿像素绝不归入 lineart_rec_idx；Skin/SkinShadow 专属槽不外溢到无关背景或衣物
                 if ri == lineart_rec_idx || ri == skin_shadow_rec_idx {
                     continue;
                 }
-                if ri == skin_rec_idx && (is_cool_white_hair || near_fg_border) {
+                if ri == skin_rec_idx
+                    && (is_cool_white_hair
+                        || !in_face_neck
+                        || skin_has_non_skin_alt
+                        || recipes[ri].is_shared_skin_glaze)
+                {
+                    continue;
+                }
+                // 扩展人脸包络与颈部走廊内彻底禁绝 5 灰绿 (364329) 脏块（仅真正高饱和绿发/绿饰除外）
+                if in_expanded_face_neck && !is_saturated_green && recipes[ri].base_idx == 5 {
                     continue;
                 }
                 let is_keep_border_bg = opts.compose.bg_mode == BgMode::Keep
@@ -2035,6 +2104,18 @@ pub fn compile_cel_draft_with_unify(
                 && recipes[ru].base_idx == 17)
     };
     let same_ivory_base = recipes[skin_rec_idx].base_idx == recipes[ivory_rec_idx].base_idx;
+    let in_any_eye_box = |p_idx: usize| -> bool {
+        let px = (p_idx % w) as u32;
+        let py = (p_idx / w) as u32;
+        face.as_ref()
+            .map(|f| {
+                [f.left_eye, f.right_eye]
+                    .into_iter()
+                    .flatten()
+                    .any(|[ex0, ey0, ex1, ey1]| px >= ex0 && px < ex1 && py >= ey0 && py < ey1)
+            })
+            .unwrap_or(false)
+    };
     let mut boundary_line_hits: Vec<usize> = Vec::new();
     let px_gray = |p_idx: usize| -> f32 {
         let o = p_idx * 4;
@@ -2044,7 +2125,7 @@ pub fn compile_cel_draft_with_unify(
         for x in 1..w.saturating_sub(1) {
             let idx = y * w + x;
             let r0 = pixel_recipe[idx];
-            if !is_skin_r(r0) {
+            if !is_skin_r(r0) || in_any_eye_box(idx) {
                 continue;
             }
             let o0 = idx * 4;
@@ -2053,10 +2134,21 @@ pub fn compile_cel_draft_with_unify(
                 .hypot((px_gray(idx + w) - px_gray(idx - w)).abs());
             for nb in [idx - 1, idx + 1, idx - w, idx + w] {
                 let rn = pixel_recipe[nb];
-                if !is_hair_white_r(rn) {
+                if !is_hair_white_r(rn) || in_any_eye_box(nb) {
                     continue;
                 }
                 let on = nb * 4;
+                let nr_f = raw_rgba[on] as f32;
+                let ng_f = raw_rgba[on + 1] as f32;
+                let nb_f = raw_rgba[on + 2] as f32;
+                let n_lum = 0.299 * nr_f + 0.587 * ng_f + 0.114 * nb_f;
+                let n_sat = nr_f.max(ng_f).max(nb_f) - nr_f.min(ng_f).min(nb_f);
+                // 仅当非皮肤侧像素真实属于冷白发丝时才写入发肤分界线稿，严禁沿着 face_box/neck_corridor 人工矩形边画框！
+                let nb_is_real_cool_white_hair =
+                    n_lum >= 224.0 && nb_f >= nr_f - 2.0 && n_sat <= 20.0;
+                if !nb_is_real_cool_white_hair {
+                    continue;
+                }
                 let rb_hair = raw_rgba[on] as i32 - raw_rgba[on + 2] as i32;
                 let hue_step = (rb_skin - rb_hair).abs();
                 let grad_n = if nb % w > 0 && nb % w + 1 < w && nb / w > 0 && nb / w + 1 < h {
@@ -2066,11 +2158,10 @@ pub fn compile_cel_draft_with_unify(
                     0.0
                 };
                 let relaxed_hit = same_ivory_base
-                    && (grad0 >= 14.0 || grad_n >= 14.0 || hue_step >= 6);
-                if same_ivory_base
-                    || relaxed_hit
-                    || thin_ridge_mask[idx] >= 12
-                    || thin_ridge_mask[nb] >= 12
+                    && (grad0 >= 14.0 || grad_n >= 14.0 || hue_step >= 10);
+                if relaxed_hit
+                    || thin_ridge_mask[idx] >= 18
+                    || thin_ridge_mask[nb] >= 18
                     || lineart_mask[idx] >= 40
                     || lineart_mask[nb] >= 40
                 {
@@ -3051,6 +3142,48 @@ pub fn compile_cel_draft_with_unify(
                 reg.is_bg_band = true;
                 reg.slot = ColorSlot::Background;
             }
+        }
+    }
+
+    // 二次收紧 ColorSlot::Skin / SkinShadow 空间约束，防止任何跨框或无脸大色块被误标为皮肤
+    for reg in &mut regions {
+        if !matches!(reg.slot, ColorSlot::Skin | ColorSlot::SkinShadow) {
+            continue;
+        }
+        if reg.is_bg_band || reg.area > (n * 38) / 100 {
+            reg.slot = if reg.is_bg_band {
+                ColorSlot::Background
+            } else {
+                ColorSlot::OutfitMain
+            };
+            continue;
+        }
+        if let Some([fx0, fy0, fx1, fy1]) = fbox {
+            let fw = fx1.saturating_sub(fx0).max(1) as f32;
+            let fh = fy1.saturating_sub(fy0).max(1) as f32;
+            let ex0 = fx0 as f32 - fw * 0.35;
+            let ey0 = fy0 as f32 - fh * 0.12;
+            let ex1 = fx1 as f32 + fw * 0.35;
+            let ey1 = fy1 as f32 + fh * 0.88;
+            let rcx = 0.5 * (reg.bbox[0] + reg.bbox[2]) as f32;
+            let rcy = 0.5 * (reg.bbox[1] + reg.bbox[3]) as f32;
+            let bw_r = reg.bbox[2].saturating_sub(reg.bbox[0]) as f32;
+            let bh_r = reg.bbox[3].saturating_sub(reg.bbox[1]) as f32;
+            let in_env = rcx >= ex0 && rcx <= ex1 && rcy >= ey0 && rcy <= ey1;
+            if !in_env || bw_r > fw * 2.2 || bh_r > fh * 2.4 {
+                let lum = 0.299 * reg.avg_rgb[0] as f32
+                    + 0.587 * reg.avg_rgb[1] as f32
+                    + 0.114 * reg.avg_rgb[2] as f32;
+                let sat = reg.avg_rgb[0].max(reg.avg_rgb[1]).max(reg.avg_rgb[2]) as f32
+                    - reg.avg_rgb[0].min(reg.avg_rgb[1]).min(reg.avg_rgb[2]) as f32;
+                reg.slot = if lum >= 224.0 && sat <= 26.0 {
+                    ColorSlot::HairBase
+                } else {
+                    ColorSlot::OutfitMain
+                };
+            }
+        } else if reg.area > 35_000 {
+            reg.slot = ColorSlot::OutfitMain;
         }
     }
 

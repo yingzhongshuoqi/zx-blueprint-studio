@@ -230,7 +230,7 @@ pub fn detect_face_features(
                 let fx1 = (x1.max(re_box[2] as f32 + 12.0)).clamp(2.0, CANVAS_W as f32) as u32;
                 let fy1 = (y1.max(m_box[3] as f32 + 18.0)).clamp(2.0, CANVAS_H as f32) as u32;
                 let _ = fg_h;
-                return Some(FaceFeatures {
+                let mut feat = FaceFeatures {
                     face_box: [fx0, fy0, fx1, fy1],
                     left_eye: Some(le_box),
                     right_eye: Some(re_box),
@@ -238,11 +238,249 @@ pub fn detect_face_features(
                     nose_pt: Some([lm.nose.x, lm.nose.y]),
                     eye_tilt_deg: tilt,
                     source: "hrnet_onnx".to_string(),
-                });
+                };
+                apply_hrnet_blindfold_gate(canvas, fg_mask, &mut feat);
+                return Some(feat);
             }
         }
     }
 
+    detect_face_features_pure_rust(canvas, fg_mask, fg_bbox)
+}
+
+/// 蒙眼带 + 闭眼 `><` 双重拦截门控（供 `hrnet_onnx` 分支及单测调用）：
+/// 1. 若脸部上区或眼间鼻梁横桥存在连续蒙眼暗带，清空双眼为 `None`；
+/// 2. 若眼眶核心区域缺少真实睁眼证据（纯白眼白、彩色虹膜或二维实心瞳孔核），同样清空双眼为 `None`（保留 `face_box` 与 `mouth_box`）。
+pub(crate) fn apply_hrnet_blindfold_gate(
+    canvas: &RgbaImage,
+    fg_mask: &[u8],
+    feat: &mut FaceFeatures,
+) {
+    let mut blindfolded =
+        crate::face_artisan::has_full_face_blindfold_band(canvas, fg_mask, feat.face_box);
+    if !blindfolded {
+        if let (Some(le), Some(re)) = (feat.left_eye, feat.right_eye) {
+            let lcx = 0.5 * (le[0] + le[2]) as f32;
+            let lcy = 0.5 * (le[1] + le[3]) as f32;
+            let lw = (le[2].saturating_sub(le[0])) as f32;
+            let rcx = 0.5 * (re[0] + re[2]) as f32;
+            let rcy = 0.5 * (re[1] + re[3]) as f32;
+            let rw = (re[2].saturating_sub(re[0])) as f32;
+            blindfolded = crate::face_artisan::is_dark_blindfold_bridge(
+                canvas, fg_mask, lcx, lcy, lw, rcx, rcy, rw,
+            );
+        }
+    }
+    if blindfolded {
+        feat.left_eye = None;
+        feat.right_eye = None;
+        return;
+    }
+
+    let left_open = feat
+        .left_eye
+        .map(|b| has_open_eye_evidence(canvas, fg_mask, b))
+        .unwrap_or(false);
+    let right_open = feat
+        .right_eye
+        .map(|b| has_open_eye_evidence(canvas, fg_mask, b))
+        .unwrap_or(false);
+    if !left_open && !right_open {
+        feat.left_eye = None;
+        feat.right_eye = None;
+    } else {
+        if !left_open {
+            feat.left_eye = None;
+        }
+        if !right_open {
+            feat.right_eye = None;
+        }
+    }
+}
+
+/// 检查给定眼眶内是否存在真实睁眼特征，精准过滤 `><` 闭眼细线与纯肤色误报：
+/// - 真实冷/中性眼白（非暖肤）成片存在，或
+/// - 彩色虹膜像素存在（含浅青/蓝/绿/紫/暗琥珀红，严格排除暖肤与粉腮红），或
+/// - 具有二维实心高度与宽度的瞳孔/虹膜团块（排除单根细 `><` 折线）。
+pub(crate) fn has_open_eye_evidence(
+    canvas: &RgbaImage,
+    fg_mask: &[u8],
+    eye_box: [u32; 4],
+) -> bool {
+    let [ex0, ey0, ex1, ey1] = eye_box;
+    let ew = ex1.saturating_sub(ex0);
+    let eh = ey1.saturating_sub(ey0);
+    if ew < 8 || eh < 6 {
+        return false;
+    }
+    // 收缩至眼眶内部核心 76%×74%，避免把眉弓/额头暗发丝误当实心瞳孔
+    let cx0 = (ex0 + (ew * 12) / 100).min(CANVAS_W);
+    let cy0 = (ey0 + (eh * 13) / 100).min(CANVAS_H);
+    let cx1 = ex1.saturating_sub((ew * 12) / 100).min(CANVAS_W);
+    let cy1 = ey1.saturating_sub((eh * 13) / 100).min(CANVAS_H);
+    if cx1 <= cx0 + 4 || cy1 <= cy0 + 4 {
+        return false;
+    }
+
+    let cw = CANVAS_W as usize;
+    let raw = canvas.as_raw();
+    let mut sclera_px = 0usize;
+    let mut sclera_y_sum = 0.0f32;
+    let mut vivid_iris_px = 0usize;
+    let mut iris_dark_y_sum = 0.0f32;
+    let mut iris_dark_cnt = 0usize;
+    let mut co_rows = 0usize;
+    let mut thick_dark_rows = 0usize;
+    let mut total_fg = 0usize;
+
+    for y in cy0..cy1 {
+        let mut contig_dark = 0usize;
+        let mut max_contig_dark = 0usize;
+        let mut row_sclera = 0usize;
+        let mut row_iris_dark = 0usize;
+        for x in cx0..cx1 {
+            let idx = (y as usize) * cw + (x as usize);
+            if fg_mask[idx] < 128 {
+                contig_dark = 0;
+                continue;
+            }
+            total_fg += 1;
+            let o = idx * 4;
+            let r = raw[o] as f32;
+            let g = raw[o + 1] as f32;
+            let b = raw[o + 2] as f32;
+            let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            let sat = r.max(g).max(b) - r.min(g).min(b);
+
+            let is_warm_skin_or_blush =
+                lum >= 165.0 && r >= g && r >= b + 4.0 && (r - g) <= 46.0;
+
+            // 1. 真正冷/中性纯白眼白
+            if lum >= 220.0 && sat <= 16.0 && b >= r - 2.0 && (r - g).abs() <= 10.0 {
+                sclera_px += 1;
+                sclera_y_sum += y as f32;
+                row_sclera += 1;
+            }
+            // 2. 彩色饱和虹膜（排除暖肤与腮红）
+            let is_vivid_iris = !is_warm_skin_or_blush
+                && ((sat > 24.0 && (b - r >= 14.0 || g - r >= 12.0 || lum < 162.0))
+                    || (sat > 38.0 && lum < 185.0));
+            if is_vivid_iris {
+                vivid_iris_px += 1;
+            }
+            // 3. 非暖肤暗色瞳孔/虹膜盘连续水平跨度（单根 >< 闭眼斜线每行通常 <= 4px）
+            if !is_warm_skin_or_blush && lum < 142.0 {
+                contig_dark += 1;
+                if contig_dark > max_contig_dark {
+                    max_contig_dark = contig_dark;
+                }
+            } else {
+                contig_dark = 0;
+            }
+            if is_vivid_iris || (!is_warm_skin_or_blush && lum < 142.0) {
+                iris_dark_y_sum += y as f32;
+                iris_dark_cnt += 1;
+                row_iris_dark += 1;
+            }
+        }
+        if max_contig_dark >= 8 {
+            thick_dark_rows += 1;
+        }
+        if row_sclera >= 2 && row_iris_dark >= 4 {
+            co_rows += 1;
+        }
+    }
+
+    if total_fg < 48 {
+        return false;
+    }
+    let min_sclera = (total_fg / 80).clamp(22, 45);
+    let min_iris = (total_fg / 36).clamp(18, 56);
+    if !(sclera_px >= min_sclera && (vivid_iris_px >= min_iris || thick_dark_rows >= 6)) {
+        return false;
+    }
+    // 真实睁眼中眼白与虹膜/瞳孔在垂直方向存在重叠；若纯白全在顶部且下方几乎全为非肤暗色实体（头外白背景+实心头发），拒收
+    let top_y1 = cy0 + ((cy1 - cy0) / 4).max(2);
+    let mut top_tot = 0usize;
+    let mut top_sclera = 0usize;
+    let mut top_dark_non_skin = 0usize;
+    let mut top_skin = 0usize;
+    for y in cy0..top_y1 {
+        for x in cx0..cx1 {
+            let idx = (y as usize) * cw + (x as usize);
+            if fg_mask[idx] < 128 {
+                continue;
+            }
+            top_tot += 1;
+            let o = idx * 4;
+            let r = raw[o] as f32;
+            let g = raw[o + 1] as f32;
+            let b = raw[o + 2] as f32;
+            let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            let sat = r.max(g).max(b) - r.min(g).min(b);
+            let is_warm_skin =
+                lum >= 165.0 && r > b + 4.0 && r >= g - 4.0 && (r - g) <= 46.0;
+            if is_warm_skin {
+                top_skin += 1;
+            } else if lum >= 220.0 && sat <= 16.0 && b >= r - 2.0 && (r - g).abs() <= 10.0 {
+                top_sclera += 1;
+            } else if lum < 145.0 {
+                top_dark_non_skin += 1;
+            }
+        }
+    }
+    if iris_dark_cnt > 0 && sclera_px > 0 {
+        let mean_scl_y = sclera_y_sum / sclera_px as f32;
+        let mean_ir_y = iris_dark_y_sum / iris_dark_cnt as f32;
+        if co_rows < 2 || (mean_scl_y + (eh as f32) * 0.22 < mean_ir_y && top_tot >= 8 && top_sclera * 100 >= top_tot * 55) {
+            return false;
+        }
+    }
+
+    // 4. 面部皮肤包围门控：真实人眼下方与眼周必有暖肤色包围；拦截落在头身外缘（白背景+深发边界）的幻觉框
+    let pad_x = (ew / 4).max(4);
+    let pad_yb = ((eh * 35) / 100).max(4);
+    let sx0 = ex0.saturating_sub(pad_x);
+    let sx1 = (ex1 + pad_x).min(CANVAS_W);
+    let mid_y = (ey0 + ey1) / 2;
+    let sy1 = (ey1 + pad_yb).min(CANVAS_H);
+    let mut lower_skin_px = 0usize;
+    for y in mid_y..sy1 {
+        for x in sx0..sx1 {
+            let idx = (y as usize) * cw + (x as usize);
+            if fg_mask[idx] < 128 {
+                continue;
+            }
+            let o = idx * 4;
+            let r = raw[o] as f32;
+            let g = raw[o + 1] as f32;
+            let b = raw[o + 2] as f32;
+            let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            let is_warm_skin =
+                lum >= 165.0 && r > b + 4.0 && r >= g - 4.0 && (r - g) <= 46.0;
+            if is_warm_skin {
+                lower_skin_px += 1;
+            }
+        }
+    }
+    if lower_skin_px < 12 {
+        return false;
+    }
+
+    // 5. 核心顶部 25% 防边界实心头发幻觉：若顶部全是非肤暗发且零眼睑/皮肤、同时下方皮肤稀少，拒收
+    if top_tot >= 16 && top_dark_non_skin * 100 >= top_tot * 92 && top_skin == 0 && lower_skin_px < 48 {
+        return false;
+    }
+
+    true
+}
+
+/// 纯 Rust 通用动漫/写实肤色聚类 + 多尺度五官检测（零 `.onnx` 模型依赖）。
+pub fn detect_face_features_pure_rust(
+    canvas: &RgbaImage,
+    fg_mask: &[u8],
+    fg_bbox: [u32; 4],
+) -> Option<FaceFeatures> {
     // 2. 纯 Rust 通用动漫/写实肤色聚类 + 五官对比验证（1/2 降采样加速，零硬编码坐标）
     let sw = (CANVAS_W / 2) as usize;
     let sh = (CANVAS_H / 2) as usize;
@@ -409,12 +647,12 @@ pub fn detect_face_features(
         }
 
         let area_frac = area as f32 / fg_area_s.max(1) as f32;
-        if !(0.0025..=0.40).contains(&area_frac) {
+        if !(0.0015..=0.40).contains(&area_frac) {
             continue;
         }
         let bw = sx1 - sx0;
         let bh = sy1 - sy0;
-        if bw < 22 || bh < 22 {
+        if bw < 18 || bh < 18 {
             continue;
         }
         let aspect = bw as f32 / bh.max(1) as f32;
@@ -423,22 +661,41 @@ pub fn detect_face_features(
         }
         let cy_full = (sum_y / area as f64) as f32 * 2.0;
         let rel_cy = (cy_full - fy0 as f32) / fh;
-        let pos_score = (-((rel_cy - 0.40) / 0.26).powi(2)).exp();
+        let pos_score = (-((rel_cy - 0.40) / 0.28).powi(2)).exp();
 
-        // 检查扩展框内是否存在暗瞳孔/睫毛高对比特征（过滤纯色手掌/手臂）
-        let ex0 = sx0.saturating_sub((bw as f32 * 0.12) as usize);
-        let ey0 = sy0.saturating_sub((bh as f32 * 0.24) as usize);
-        let ex1 = (sx1 + (bw as f32 * 0.12) as usize).min(sw);
-        let ey1 = (sy1 + (bh as f32 * 0.08) as usize).min(sh);
+        // 检查扩展框内是否存在暗瞳孔/睫毛/彩色虹膜高对比特征（过滤纯色手掌/手臂；收紧上扩避免吞入额头厚刘海）
+        let ex0 = sx0.saturating_sub((bw as f32 * 0.09) as usize);
+        let ey0 = sy0.saturating_sub((bh as f32 * 0.13) as usize);
+        let ex1 = (sx1 + (bw as f32 * 0.09) as usize).min(sw);
+        let ey1 = (sy1 + (bh as f32 * 0.06) as usize).min(sh);
         let mut dark_cnt = 0usize;
+        let mut iris_color_cnt = 0usize;
+        let mut internal_feat_cnt = 0usize;
         let mut edge_sum = 0.0f32;
         let mut total_p = 0usize;
+        let ix0 = sx0 + (bw * 12) / 100;
+        let ix1 = sx1.saturating_sub((bw * 12) / 100);
+        let iy0 = sy0 + (bh * 12) / 100;
+        let iy1 = sy1.saturating_sub((bh * 12) / 100);
         for y in ey0..ey1 {
             for x in ex0..ex1 {
                 let idx = y * sw + x;
                 total_p += 1;
+                let in_inner = x >= ix0 && x < ix1 && y >= iy0 && y < iy1;
                 if gray_s[idx] > 1.0 && gray_s[idx] < 118.0 {
                     dark_cnt += 1;
+                    if in_inner {
+                        internal_feat_cnt += 1;
+                    }
+                } else if !skin[idx] {
+                    let p = canvas.get_pixel((x * 2) as u32, (y * 2) as u32).0;
+                    let sat = (p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2])) as f32;
+                    if sat >= 38.0 && gray_s[idx] < 212.0 {
+                        iris_color_cnt += 1;
+                        if in_inner {
+                            internal_feat_cnt += 1;
+                        }
+                    }
                 }
                 if x + 1 < ex1 && y + 1 < ey1 {
                     let g = (gray_s[idx] - gray_s[idx + 1]).abs()
@@ -447,10 +704,10 @@ pub fn detect_face_features(
                 }
             }
         }
-        let dark_frac = dark_cnt as f32 / total_p.max(1) as f32;
+        let dark_frac = (dark_cnt + iris_color_cnt) as f32 / total_p.max(1) as f32;
         let mean_edge = (edge_sum / total_p.max(1) as f32) / 120.0;
         let contrast = mean_edge * 2.0 + (dark_frac * 2.5).min(0.40);
-        if contrast < 0.12 {
+        if contrast < 0.12 && !(internal_feat_cnt >= 24 && contrast >= 0.05) {
             continue;
         }
         let fill_ratio = area as f32 / (bw * bh).max(1) as f32;
@@ -474,206 +731,25 @@ pub fn detect_face_features(
         return None;
     }
 
-    // 3. 在脸框内部精准定位双眼与嘴/鼻焦点（沿双眼法线支持歪头！）
-    let mut fg_lums: Vec<f32> = Vec::with_capacity(bw * bh / 4);
-    let mut feat = vec![0.0f32; bw * bh];
-    for y in (0..bh).step_by(2) {
-        for x in (0..bw).step_by(2) {
-            let gx = x0 as usize + x;
-            let gy = y0 as usize + y;
-            if fg_mask[gy * CANVAS_W as usize + gx] >= 128 {
-                let p = canvas.get_pixel(gx as u32, gy as u32).0;
-                fg_lums.push(0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32);
-            }
-        }
-    }
-    fg_lums.sort_by(|a, b| a.total_cmp(b));
-    let skin_lum = if fg_lums.len() > 20 {
-        fg_lums[(fg_lums.len() * 7) / 10]
-    } else {
-        220.0
-    };
-
-    for y in 0..bh {
-        let gy = y0 as usize + y;
-        let ry = (y as f32 - bh as f32 * 0.5) / (bh as f32 * 0.44).max(1.0);
-        for x in 0..bw {
-            let gx = x0 as usize + x;
-            if fg_mask[gy * CANVAS_W as usize + gx] < 128 {
-                continue;
-            }
-            let rx = (x as f32 - bw as f32 * 0.5) / (bw as f32 * 0.44).max(1.0);
-            let ell = (rx * rx + ry * ry).sqrt();
-            let prior = ((1.10 - ell) / 0.35).clamp(0.0, 1.0);
-            if prior <= 0.0 {
-                continue;
-            }
-            let p = canvas.get_pixel(gx as u32, gy as u32).0;
-            let r = p[0] as f32;
-            let g = p[1] as f32;
-            let b = p[2] as f32;
-            let lum = 0.299 * r + 0.587 * g + 0.114 * b;
-            let dark = ((skin_lum - lum) / (skin_lum * 0.58).max(40.0)).clamp(0.0, 1.0);
-            let sat = (r.max(g).max(b) - r.min(g).min(b)) / 255.0;
-            // 同时高亮鲜艳红瞳/蓝瞳与深色睫毛，排除眼下柔和浅粉腮红（lum > 175 && sat < 0.28）
-            let vivid_iris = if (r - g >= 44.0 && r - b >= 40.0 && lum < 195.0)
-                || (b - r >= 28.0 && lum < 185.0)
-            {
-                0.75
-            } else {
-                0.0
-            };
-            feat[y * bw + x] = (dark * 1.25 + sat * 0.65 + vivid_iris) * prior;
-        }
-    }
-
-    // 盒式平滑特征能量图
-    let krad = ((bw.min(bh) as f32 * 0.06).round() as usize).clamp(4, 14);
-    let mut sm = vec![0.0f32; bw * bh];
-    for y in 0..bh {
-        for x in 0..bw {
-            let mut acc = 0.0f32;
-            let mut cnt = 0usize;
-            let yy0 = y.saturating_sub(krad);
-            let yy1 = (y + krad).min(bh - 1);
-            let xx0 = x.saturating_sub(krad);
-            let xx1 = (x + krad).min(bw - 1);
-            for yy in (yy0..=yy1).step_by(2) {
-                for xx in (xx0..=xx1).step_by(2) {
-                    acc += feat[yy * bw + xx];
-                    cnt += 1;
-                }
-            }
-            sm[y * bw + x] = acc / cnt.max(1) as f32;
-        }
-    }
-
-    // NMS 找最多 2 个眼部主峰（位于脸部中上部 16%..64%，且第二只眼相对第一只眼倾斜角不超过 42°，严防误检衣领/下巴！）
-    let mut eye_map = sm.clone();
-    for y in 0..bh {
-        if y < (bh as f32 * 0.16) as usize || y > (bh as f32 * 0.64) as usize {
-            for x in 0..bw {
-                eye_map[y * bw + x] = 0.0;
-            }
-        }
-    }
-    let min_sep = ((bw as f32 * 0.24) as i32).max(24);
-    let eye_rx = ((bw as f32 * 0.21) as u32).max(24);
-    let eye_ry = ((bh as f32 * 0.18) as u32).max(20);
-    let mut eye_boxes: Vec<[u32; 4]> = Vec::new();
-    let mut first_eye_local: Option<(usize, usize)> = None;
-
-    for _ in 0..2 {
-        let mut best_v = 0.0f32;
-        let mut bx = 0usize;
-        let mut by = 0usize;
-        for y in 0..bh {
-            for x in 0..bw {
-                let v = eye_map[y * bw + x];
-                if v <= best_v {
-                    continue;
-                }
-                if let Some((fx, fy)) = first_eye_local {
-                    let dx = (x as f32 - fx as f32).abs();
-                    let dy = (y as f32 - fy as f32).abs();
-                    if dx < dy * 1.18 {
-                        continue;
-                    }
-                }
-                best_v = v;
-                bx = x;
-                by = y;
-            }
-        }
-        if best_v < 0.14 {
-            break;
-        }
-        if first_eye_local.is_none() {
-            first_eye_local = Some((bx, by));
-        }
-        let gx = x0 + bx as u32;
-        let gy = y0 + by as u32;
-        eye_boxes.push([
-            gx.saturating_sub(eye_rx).max(x0),
-            gy.saturating_sub(eye_ry).max(y0),
-            (gx + eye_rx).min(x1),
-            (gy + eye_ry).min(y1),
-        ]);
-        for y in 0..bh {
-            let dy = y as i32 - by as i32;
-            for x in 0..bw {
-                let dx = x as i32 - bx as i32;
-                if dx * dx + dy * dy <= min_sep * min_sep {
-                    eye_map[y * bw + x] = 0.0;
-                }
-            }
-        }
-    }
-
-    eye_boxes.sort_by_key(|b| b[0] + b[2]);
-    // 防止双眼包围盒在中线互相重叠串色
-    if eye_boxes.len() == 2 && eye_boxes[0][2] > eye_boxes[1][0] {
-        let mid_x = (eye_boxes[0][0] + eye_boxes[0][2] + eye_boxes[1][0] + eye_boxes[1][2]) / 4;
-        eye_boxes[0][2] = eye_boxes[0][2].min(mid_x);
-        eye_boxes[1][0] = eye_boxes[1][0].max(mid_x);
-    }
-    let left_eye = eye_boxes.first().copied();
-    let right_eye = eye_boxes.get(1).copied();
-
-    // 嘴/鼻区域定位（沿双眼连线法线向下，完美适配歪头）
-    let mut eye_tilt_deg = 0.0f32;
-    let mut nose_pt = None;
-    let mouth_box;
-
-    if let (Some(le), Some(re)) = (left_eye, right_eye) {
-        let e1 = [0.5 * (le[0] + le[2]) as f32, 0.5 * (le[1] + le[3]) as f32];
-        let e2 = [0.5 * (re[0] + re[2]) as f32, 0.5 * (re[1] + re[3]) as f32];
-        let mid_x = 0.5 * (e1[0] + e2[0]);
-        let mid_y = 0.5 * (e1[1] + e2[1]);
-        let dx = e2[0] - e1[0];
-        let dy = e2[1] - e1[1];
-        let elen = dx.hypot(dy).max(16.0);
-        eye_tilt_deg = dy.atan2(dx.abs().max(1.0)).to_degrees();
-        // 向下法向量 (-dy/L, dx/L)
-        let nx = -dy / elen;
-        let ny = dx / elen;
-        nose_pt = Some([mid_x + nx * elen * 0.28, mid_y + ny * elen * 0.28]);
-
-        let exp_mx = mid_x + nx * elen * 0.48;
-        let exp_my = mid_y + ny * elen * 0.48;
-        let mrx = ((bw as f32 * 0.19) as u32).max(26);
-        let mry = ((bh as f32 * 0.22) as u32).max(26);
-        let mx = exp_mx.clamp(x0 as f32, x1 as f32) as u32;
-        let my = exp_my.clamp(y0 as f32, y1 as f32) as u32;
-        mouth_box = Some([
-            mx.saturating_sub(mrx).max(x0),
-            my.saturating_sub(mry).max(y0),
-            (mx + mrx).min(x1),
-            (my + mry).min(y1),
-        ]);
-    } else {
-        let mx = (x0 + x1) / 2;
-        let my = y0 + ((bh as f32) * 0.72) as u32;
-        let mrx = ((bw as f32 * 0.17) as u32).max(22);
-        let mry = ((bh as f32 * 0.14) as u32).max(16);
-        mouth_box = Some([
-            mx.saturating_sub(mrx).max(x0),
-            my.saturating_sub(mry).max(y0),
-            (mx + mrx).min(x1),
-            (my + mry).min(y1),
-        ]);
-    }
+    // 3. 委托 `face_artisan` 纯 Rust 多尺度五官检测器定位双眼、嘴部细弧与鼻尖（无 ONNX 依赖）
+    let parts = crate::face_artisan::detect_multiscale_face_parts_rust(canvas, fg_mask, face_box);
 
     let _ = fw;
-    Some(FaceFeatures {
+    let mut feat = FaceFeatures {
         face_box,
-        left_eye,
-        right_eye,
-        mouth_box,
-        nose_pt,
-        eye_tilt_deg,
+        left_eye: parts.left_eye,
+        right_eye: parts.right_eye,
+        mouth_box: parts.mouth_box,
+        nose_pt: parts.nose_pt,
+        eye_tilt_deg: parts.eye_tilt_deg,
         source: "rust_anime_detector".to_string(),
-    })
+    };
+    apply_hrnet_blindfold_gate(canvas, fg_mask, &mut feat);
+    if feat.left_eye.is_none() && feat.right_eye.is_none() {
+        feat.nose_pt = None;
+        feat.eye_tilt_deg = 0.0;
+    }
+    Some(feat)
 }
 
 /// 规划全部赛璐璐色块的严格语义 Z 轴前后顺序（DAG 拓扑排序 + T-junction 包含关系）。

@@ -920,6 +920,169 @@ impl SdfAccelerator {
         Some(results)
     }
 
+    /// 与 `sdf_refine.wgsl` 完全等价的 CPU 端连续 SDF（直接使用 `cos_r/sin_r`，避免角度往返舍入漂移）
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_shape_sdf_cs(
+        shape_idx: u32,
+        px: f32,
+        py: f32,
+        cx: f32,
+        cy: f32,
+        sx: f32,
+        sy: f32,
+        cos_r: f32,
+        sin_r: f32,
+    ) -> f32 {
+        #[inline]
+        fn eval_poly(lx: f32, ly: f32, sx: f32, sy: f32, verts: &[[f32; 2]]) -> f32 {
+            let n = verts.len();
+            let mut min_d2 = 1e20f32;
+            let mut inside = false;
+            let mut j = n - 1;
+            for i in 0..n {
+                let ax = verts[j][0] * sx;
+                let ay = verts[j][1] * sy;
+                let bx = verts[i][0] * sx;
+                let by = verts[i][1] * sy;
+                let ex = bx - ax;
+                let ey = by - ay;
+                let wx = lx - ax;
+                let wy = ly - ay;
+                let e2 = ex * ex + ey * ey;
+                let t = if e2 > 1e-10 {
+                    ((wx * ex + wy * ey) / e2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let dx = wx - ex * t;
+                let dy = wy - ey * t;
+                min_d2 = min_d2.min(dx * dx + dy * dy);
+                if (ay > ly) != (by > ly) {
+                    let x_int = ax + (ly - ay) * (bx - ax) / (by - ay);
+                    if lx < x_int {
+                        inside = !inside;
+                    }
+                }
+                j = i;
+            }
+            let d = min_d2.sqrt();
+            if inside { -d } else { d }
+        }
+
+        const TRI_VERTS: [[f32; 2]; 3] = [[0.0, -0.5], [0.5, 0.5], [-0.5, 0.5]];
+        const HEX_VERTS: [[f32; 2]; 6] = [
+            [-0.25, -0.433013],
+            [0.25, -0.433013],
+            [0.50, 0.0],
+            [0.25, 0.433013],
+            [-0.25, 0.433013],
+            [-0.50, 0.0],
+        ];
+        const TRAP_VERTS: [[f32; 2]; 4] =
+            [[-0.3, -0.3], [0.3, -0.3], [0.5, 0.3], [-0.5, 0.3]];
+        const PARA_VERTS: [[f32; 2]; 4] = [
+            [-0.5, -0.3125],
+            [0.1666667, -0.3125],
+            [0.5, 0.3125],
+            [-0.1666667, 0.3125],
+        ];
+        const STAR_VERTS: [[f32; 2]; 10] = [
+            [0.0, -0.475528],
+            [0.118034, -0.112257],
+            [0.50, -0.112257],
+            [0.190983, 0.112257],
+            [0.309017, 0.475528],
+            [0.0, 0.251014],
+            [-0.309017, 0.475528],
+            [-0.190983, 0.112257],
+            [-0.50, -0.112257],
+            [-0.118034, -0.112257],
+        ];
+        const HEART_VERTS: [[f32; 2]; 44] = [
+            [0.00000000, -0.20348837],
+            [0.01744186, -0.25581395],
+            [0.04069767, -0.30232558],
+            [0.07558140, -0.33720930],
+            [0.11046512, -0.36627907],
+            [0.15116279, -0.38604651],
+            [0.19186047, -0.39651163],
+            [0.23837209, -0.39883721],
+            [0.28488372, -0.39534884],
+            [0.32558140, -0.38604651],
+            [0.36627907, -0.36976744],
+            [0.40697674, -0.34186047],
+            [0.44186047, -0.30697674],
+            [0.47093023, -0.25930233],
+            [0.49069767, -0.20930233],
+            [0.50000000, -0.15116279],
+            [0.49534884, -0.09302326],
+            [0.47674419, -0.03255814],
+            [0.44186047, 0.03837209],
+            [0.38953488, 0.10930233],
+            [0.32558140, 0.17906977],
+            [0.24418605, 0.24302326],
+            [0.00000000, 0.40116279],
+            [-0.24418605, 0.24302326],
+            [-0.32558140, 0.17906977],
+            [-0.38953488, 0.10930233],
+            [-0.44186047, 0.03837209],
+            [-0.47674419, -0.03255814],
+            [-0.49534884, -0.09302326],
+            [-0.50000000, -0.15116279],
+            [-0.49069767, -0.20930233],
+            [-0.47093023, -0.25930233],
+            [-0.44186047, -0.30697674],
+            [-0.40697674, -0.34186047],
+            [-0.36627907, -0.36976744],
+            [-0.32558140, -0.38604651],
+            [-0.28488372, -0.39534884],
+            [-0.23837209, -0.39883721],
+            [-0.19186047, -0.39651163],
+            [-0.15116279, -0.38604651],
+            [-0.11046512, -0.36627907],
+            [-0.07558140, -0.33720930],
+            [-0.04069767, -0.30232558],
+            [-0.01744186, -0.25581395],
+        ];
+
+        let dx = px - cx;
+        let dy = py - cy;
+        let lx = dx * cos_r + dy * sin_r;
+        let ly = -dx * sin_r + dy * cos_r;
+        let hw = (sx * 0.5).max(1e-4);
+        let hh = (sy * 0.5).max(1e-4);
+
+        match shape_idx {
+            0 => {
+                let qx = lx.abs() - hw;
+                let qy = ly.abs() - hh;
+                let ox = qx.max(0.0);
+                let oy = qy.max(0.0);
+                (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0)
+            }
+            1 => eval_poly(lx, ly, sx, sy, &TRI_VERTS),
+            2 => {
+                let nx = lx / hw;
+                let ny = ly / hh;
+                let k0 = (nx * nx + ny * ny).sqrt();
+                if k0 < 1e-6 {
+                    -hw.min(hh)
+                } else {
+                    let k1x = lx / (hw * hw);
+                    let k1y = ly / (hh * hh);
+                    let k1 = (k1x * k1x + k1y * k1y).sqrt();
+                    k0 * (k0 - 1.0) / k1.max(1e-6)
+                }
+            }
+            3 => eval_poly(lx, ly, sx, sy, &HEX_VERTS),
+            4 => eval_poly(lx, ly, sx, sy, &TRAP_VERTS),
+            5 => eval_poly(lx, ly, sx, sy, &PARA_VERTS),
+            6 => eval_poly(lx, ly, sx, sy, &HEART_VERTS),
+            _ => eval_poly(lx, ly, sx, sy, &STAR_VERTS),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn eval_cpu_batch_grads(
         img_w: u32,
@@ -936,18 +1099,22 @@ impl SdfAccelerator {
         let eps = aa_eps.max(1e-3);
         let d_xy = 0.25f32;
         let d_rot = 0.5f32;
+        let cos_d: f32 = 0.99996192306;
+        let sin_d: f32 = 0.00872653550;
         cands
             .par_iter()
             .map(|c| {
-                let shape_id = 361360 + c.shape_idx as i32;
-                let rot_deg = c.sin_r.atan2(c.cos_r).to_degrees();
                 let d_s_base = (0.01 * c.sx.max(c.sy)).max(0.25);
                 let sx_p = c.sx + d_s_base;
                 let sx_m = (c.sx - d_s_base).max(1.0);
                 let sy_p = c.sy + d_s_base;
                 let sy_m = (c.sy - d_s_base).max(1.0);
-                let denom_sx = (sx_p - sx_m).max(1e-4) as f64;
-                let denom_sy = (sy_p - sy_m).max(1e-4) as f64;
+                let denom_sx = (sx_p - sx_m).max(1e-4);
+                let denom_sy = (sy_p - sy_m).max(1e-4);
+                let cos_p = c.cos_r * cos_d - c.sin_r * sin_d;
+                let sin_p = c.sin_r * cos_d + c.cos_r * sin_d;
+                let cos_m = c.cos_r * cos_d + c.sin_r * sin_d;
+                let sin_m = c.sin_r * cos_d - c.cos_r * sin_d;
 
                 let mut acc = [0.0f64; 6];
                 for y in tile[1]..tile[3] {
@@ -963,8 +1130,8 @@ impl SdfAccelerator {
                         let wt = weight_buf[idx];
 
                         let cov = if m > 1e-5 {
-                            let sdf = eval_shape_sdf(
-                                shape_id, px, py, c.cx, c.cy, c.sx, c.sy, rot_deg,
+                            let sdf = Self::eval_shape_sdf_cs(
+                                c.shape_idx, px, py, c.cx, c.cy, c.sx, c.sy, c.cos_r, c.sin_r,
                             );
                             (0.5 - sdf / eps).clamp(0.0, 1.0)
                         } else {
@@ -987,9 +1154,15 @@ impl SdfAccelerator {
                             err_q = pred_q - tgt[3];
                             pix_loss += err_q * err_q;
                         }
+                        // 与 sdf_refine.wgsl 严格数学等价的 C1 连续亚像素边界带宽平滑正则
+                        let in_band = m > 1e-5 && cov > 0.0 && cov < 1.0 && wt > 0.0;
+                        if in_band {
+                            let c1 = cov * (1.0 - cov);
+                            pix_loss += 16.0 * c1 * c1;
+                        }
                         acc[5] += (wt * pix_loss) as f64;
 
-                        if m > 1e-5 && cov > 0.0 && cov < 1.0 && wt > 0.0 {
+                        if in_band {
                             let mut dl_dcov = 2.0
                                 * c.alpha
                                 * m
@@ -999,86 +1172,50 @@ impl SdfAccelerator {
                             if transparent_mode {
                                 dl_dcov -= 2.0 * c.alpha * m * err_q * und[3];
                             }
-                            let dl_dd = (wt * dl_dcov * (-1.0 / eps)) as f64;
+                            dl_dcov += 32.0 * cov * (1.0 - cov) * (1.0 - 2.0 * cov);
+                            let dl_dd = wt * dl_dcov * (-1.0 / eps);
 
-                            let d_cx_p = eval_shape_sdf(
-                                shape_id,
-                                px,
-                                py,
-                                c.cx + d_xy,
-                                c.cy,
-                                c.sx,
-                                c.sy,
-                                rot_deg,
+                            let d_cx_p = Self::eval_shape_sdf_cs(
+                                c.shape_idx, px, py, c.cx + d_xy, c.cy, c.sx, c.sy, c.cos_r, c.sin_r,
                             );
-                            let d_cx_m = eval_shape_sdf(
-                                shape_id,
-                                px,
-                                py,
-                                c.cx - d_xy,
-                                c.cy,
-                                c.sx,
-                                c.sy,
-                                rot_deg,
+                            let d_cx_m = Self::eval_shape_sdf_cs(
+                                c.shape_idx, px, py, c.cx - d_xy, c.cy, c.sx, c.sy, c.cos_r, c.sin_r,
                             );
-                            let d_cy_p = eval_shape_sdf(
-                                shape_id,
-                                px,
-                                py,
-                                c.cx,
-                                c.cy + d_xy,
-                                c.sx,
-                                c.sy,
-                                rot_deg,
+                            let d_cy_p = Self::eval_shape_sdf_cs(
+                                c.shape_idx, px, py, c.cx, c.cy + d_xy, c.sx, c.sy, c.cos_r, c.sin_r,
                             );
-                            let d_cy_m = eval_shape_sdf(
-                                shape_id,
-                                px,
-                                py,
-                                c.cx,
-                                c.cy - d_xy,
-                                c.sx,
-                                c.sy,
-                                rot_deg,
+                            let d_cy_m = Self::eval_shape_sdf_cs(
+                                c.shape_idx, px, py, c.cx, c.cy - d_xy, c.sx, c.sy, c.cos_r, c.sin_r,
                             );
-                            let d_sx_p = eval_shape_sdf(
-                                shape_id, px, py, c.cx, c.cy, sx_p, c.sy, rot_deg,
+                            let d_sx_p = Self::eval_shape_sdf_cs(
+                                c.shape_idx, px, py, c.cx, c.cy, sx_p, c.sy, c.cos_r, c.sin_r,
                             );
-                            let d_sx_m = eval_shape_sdf(
-                                shape_id, px, py, c.cx, c.cy, sx_m, c.sy, rot_deg,
+                            let d_sx_m = Self::eval_shape_sdf_cs(
+                                c.shape_idx, px, py, c.cx, c.cy, sx_m, c.sy, c.cos_r, c.sin_r,
                             );
-                            let d_sy_p = eval_shape_sdf(
-                                shape_id, px, py, c.cx, c.cy, c.sx, sy_p, rot_deg,
+                            let d_sy_p = Self::eval_shape_sdf_cs(
+                                c.shape_idx, px, py, c.cx, c.cy, c.sx, sy_p, c.cos_r, c.sin_r,
                             );
-                            let d_sy_m = eval_shape_sdf(
-                                shape_id, px, py, c.cx, c.cy, c.sx, sy_m, rot_deg,
+                            let d_sy_m = Self::eval_shape_sdf_cs(
+                                c.shape_idx, px, py, c.cx, c.cy, c.sx, sy_m, c.cos_r, c.sin_r,
                             );
-                            let d_rot_p = eval_shape_sdf(
-                                shape_id,
-                                px,
-                                py,
-                                c.cx,
-                                c.cy,
-                                c.sx,
-                                c.sy,
-                                rot_deg + d_rot,
+                            let d_rot_p = Self::eval_shape_sdf_cs(
+                                c.shape_idx, px, py, c.cx, c.cy, c.sx, c.sy, cos_p, sin_p,
                             );
-                            let d_rot_m = eval_shape_sdf(
-                                shape_id,
-                                px,
-                                py,
-                                c.cx,
-                                c.cy,
-                                c.sx,
-                                c.sy,
-                                rot_deg - d_rot,
+                            let d_rot_m = Self::eval_shape_sdf_cs(
+                                c.shape_idx, px, py, c.cx, c.cy, c.sx, c.sy, cos_m, sin_m,
                             );
 
-                            acc[0] += dl_dd * ((d_cx_p - d_cx_m) as f64 / (2.0 * d_xy as f64));
-                            acc[1] += dl_dd * ((d_cy_p - d_cy_m) as f64 / (2.0 * d_xy as f64));
-                            acc[2] += dl_dd * ((d_sx_p - d_sx_m) as f64 / denom_sx);
-                            acc[3] += dl_dd * ((d_sy_p - d_sy_m) as f64 / denom_sy);
-                            acc[4] += dl_dd * ((d_rot_p - d_rot_m) as f64 / (2.0 * d_rot as f64));
+                            let g0 = dl_dd * ((d_cx_p - d_cx_m) / (2.0 * d_xy));
+                            let g1 = dl_dd * ((d_cy_p - d_cy_m) / (2.0 * d_xy));
+                            let g2 = dl_dd * ((d_sx_p - d_sx_m) / denom_sx);
+                            let g3 = dl_dd * ((d_sy_p - d_sy_m) / denom_sy);
+                            let g4 = dl_dd * ((d_rot_p - d_rot_m) / (2.0 * d_rot));
+                            acc[0] += g0 as f64;
+                            acc[1] += g1 as f64;
+                            acc[2] += g2 as f64;
+                            acc[3] += g3 as f64;
+                            acc[4] += g4 as f64;
                         }
                     }
                 }
@@ -2200,6 +2337,69 @@ mod tests {
                 init_res.loss,
                 final_res.loss
             );
+        }
+    }
+
+    #[test]
+    fn test_sdf_gradients_strict_sub1e4_and_bandwidth_reg() {
+        let acc_gpu = SdfAccelerator::new(false);
+        let acc_cpu = SdfAccelerator::new(true);
+        let w = 160u32;
+        let h = 128u32;
+        let (target, under, over, weight) = make_synthetic_buffers(w, h, false);
+        let sess = acc_gpu.create_canvas_session(w, h, &target, &weight, false);
+        let cands: Vec<GpuCandidate> = [SHAPE_IDS[0], SHAPE_IDS[2], SHAPE_IDS[4], SHAPE_IDS[5]]
+            .iter()
+            .enumerate()
+            .map(|(idx, &sid)| {
+                let s = Sticker::new_centered(
+                    sid,
+                    PALETTE_IDS[(idx * 4 + 2) % 20],
+                    58.0 + (idx as f64) * 11.0,
+                    50.0 + (idx as f64) * 6.0,
+                    62.0,
+                    44.0,
+                    (idx as i32 * 23 + 11) % 360,
+                    100,
+                );
+                GpuCandidate::from_sticker(&s, 1.0)
+            })
+            .collect();
+        let tile = [12, 8, 148, 120];
+        let g_cpu = acc_cpu.eval_batch_sdf_gradients(
+            None, w, h, tile, &cands, &target, &under, &over, &weight, false, 1.8, false,
+        );
+        let g_gpu = acc_gpu.eval_batch_sdf_gradients(
+            sess.as_ref(), w, h, tile, &cands, &target, &under, &over, &weight, false, 1.8, false,
+        );
+        for (i, (c, g)) in g_cpu.iter().zip(g_gpu.iter()).enumerate() {
+            // IEEE-754 f32 抵消误差下限：当某分量因对称抵消远小于总梯度模长（< 0.5% * ||g||）时，
+            // GPU FMA 与 CPU 非 FMA 在未抵消积分上的 1e-6 舍入会在除以小净值后被放大至 ~1e-4。
+            let grad_scale = (c.d_cx * c.d_cx
+                + c.d_cy * c.d_cy
+                + c.d_sx * c.d_sx
+                + c.d_sy * c.d_sy)
+                .sqrt();
+            for (name, va, vb) in [
+                ("d_cx", c.d_cx, g.d_cx),
+                ("d_cy", c.d_cy, g.d_cy),
+                ("d_sx", c.d_sx, g.d_sx),
+                ("d_sy", c.d_sy, g.d_sy),
+                ("d_rot", c.d_rot, g.d_rot),
+                ("loss", c.loss, g.loss),
+            ] {
+                let floor = if name == "loss" {
+                    1.0
+                } else {
+                    (grad_scale * 5e-3).max(1.0)
+                };
+                let denom = va.abs().max(vb.abs()).max(floor);
+                let rel = (va - vb).abs() / denom;
+                assert!(
+                    rel < 1e-4,
+                    "shape {i} {name} CPU/GPU rel={rel} >= 1e-4 (cpu={va}, gpu={vb}, denom={denom})"
+                );
+            }
         }
     }
 }

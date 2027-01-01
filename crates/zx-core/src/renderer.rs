@@ -320,6 +320,85 @@ pub fn compute_rmse_psnr(a: &RgbImage, b: &RgbImage) -> (f64, f64) {
     (rmse, psnr)
 }
 
+/// 计算两张同尺寸 RGBA 图像的 RGB 三通道平均绝对误差 L1 (MAE)（`0.0..=255.0`）。
+pub fn compute_l1_mae(target: &RgbaImage, rendered: &RgbaImage) -> f64 {
+    let w = target.width().min(rendered.width()) as usize;
+    let h = target.height().min(rendered.height()) as usize;
+    if w == 0 || h == 0 {
+        return 0.0;
+    }
+    let wt = target.width() as usize;
+    let wr = rendered.width() as usize;
+    let rt = target.as_raw();
+    let rr = rendered.as_raw();
+
+    let total_abs: f64 = (0..h)
+        .into_par_iter()
+        .map(|y| {
+            let mut row_sum = 0.0f64;
+            let row_t = y * wt;
+            let row_r = y * wr;
+            for x in 0..w {
+                let it = (row_t + x) * 4;
+                let ir = (row_r + x) * 4;
+                row_sum += (rt[it] as f64 - rr[ir] as f64).abs()
+                    + (rt[it + 1] as f64 - rr[ir + 1] as f64).abs()
+                    + (rt[it + 2] as f64 - rr[ir + 2] as f64).abs();
+            }
+            row_sum
+        })
+        .sum();
+
+    total_abs / ((w * h * 3) as f64)
+}
+
+/// 计算指定掩膜区域（`mask[i] > 0`）内的 RGB 三通道平均绝对误差 L1 (MAE)（`0.0..=255.0`）；掩膜为空则返回 `0.0`。
+pub fn compute_l1_mae_masked(target: &RgbaImage, rendered: &RgbaImage, mask: &[u8]) -> f64 {
+    let w = target.width().min(rendered.width()) as usize;
+    let h = target.height().min(rendered.height()) as usize;
+    if w == 0 || h == 0 || mask.is_empty() {
+        return 0.0;
+    }
+    let wt = target.width() as usize;
+    let wr = rendered.width() as usize;
+    let rt = target.as_raw();
+    let rr = rendered.as_raw();
+
+    let (total_abs, cnt): (f64, u64) = (0..h)
+        .into_par_iter()
+        .map(|y| {
+            let start = y * w;
+            if start >= mask.len() {
+                return (0.0, 0);
+            }
+            let avail_w = (mask.len() - start).min(w);
+            let m_row = &mask[start..start + avail_w];
+            let mut row_sum = 0.0f64;
+            let mut row_cnt = 0u64;
+            let row_t = y * wt;
+            let row_r = y * wr;
+            for x in 0..avail_w {
+                if m_row[x] == 0 {
+                    continue;
+                }
+                let it = (row_t + x) * 4;
+                let ir = (row_r + x) * 4;
+                row_sum += (rt[it] as f64 - rr[ir] as f64).abs()
+                    + (rt[it + 1] as f64 - rr[ir + 1] as f64).abs()
+                    + (rt[it + 2] as f64 - rr[ir + 2] as f64).abs();
+                row_cnt += 1;
+            }
+            (row_sum, row_cnt)
+        })
+        .reduce(|| (0.0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+
+    if cnt == 0 {
+        0.0
+    } else {
+        total_abs / ((cnt * 3) as f64)
+    }
+}
+
 /// 计算指定 ROI `[x0, y0, x1, y1]` 的局部 RMSE 与 PSNR。
 pub fn compute_roi_rmse_psnr(a: &RgbImage, b: &RgbImage, roi: [u32; 4]) -> (f64, f64) {
     let (w, h) = a.dimensions();
@@ -1469,5 +1548,37 @@ mod tests {
             smooth_score >= 0.88 && jagged_score <= 0.72 && smooth_score > jagged_score + 0.16,
             "smooth_score={smooth_score}, jagged_score={jagged_score}"
         );
+    }
+
+    #[test]
+    fn test_compute_l1_mae_and_masked() {
+        let a = solid_rgba(4, 4, [100, 150, 200, 255]);
+        let mut b = solid_rgba(4, 4, [100, 150, 200, 255]);
+        assert_eq!(compute_l1_mae(&a, &b), 0.0);
+        assert_eq!(compute_l1_mae_masked(&a, &b, &[]), 0.0);
+        assert_eq!(compute_l1_mae_masked(&a, &b, &[0; 16]), 0.0);
+
+        // 仅修改右下角 4 个像素，每像素 RGB 各差 [3, 6, 9] -> 单像素 MAE = (3+6+9)/3 = 6.0
+        for y in 2..4 {
+            for x in 2..4 {
+                b.put_pixel(x, y, Rgba([103, 144, 209, 255]));
+            }
+        }
+        // 全图 16 像素中 4 像素 MAE=6.0 -> 全图 MAE = 6.0 * 4 / 16 = 1.5
+        let full_mae = compute_l1_mae(&a, &b);
+        assert!((full_mae - 1.5).abs() < 1e-9, "full_mae={full_mae}");
+
+        // 掩膜仅覆盖左上角未改动区 -> 0.0
+        let mut mask_clean = vec![0u8; 16];
+        mask_clean[0] = 255;
+        mask_clean[1] = 255;
+        assert_eq!(compute_l1_mae_masked(&a, &b, &mask_clean), 0.0);
+
+        // 掩膜覆盖右下角改动区 -> 6.0
+        let mut mask_dirty = vec![0u8; 16];
+        mask_dirty[2 * 4 + 2] = 1;
+        mask_dirty[3 * 4 + 3] = 255;
+        let masked_mae = compute_l1_mae_masked(&a, &b, &mask_dirty);
+        assert!((masked_mae - 6.0).abs() < 1e-9, "masked_mae={masked_mae}");
     }
 }

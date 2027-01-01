@@ -130,7 +130,7 @@ impl ModelHub {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(12))
             .timeout(Duration::from_secs(600))
-            .user_agent("ZX-Blueprint-Studio/1.0")
+            .user_agent(concat!("ZX-Blueprint-Studio/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {

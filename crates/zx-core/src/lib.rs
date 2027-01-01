@@ -35,8 +35,9 @@ pub use purifier::{
     PurifyOptions, PurifyReport,
 };
 pub use renderer::{
-    composite_checkerboard, composite_on_color, compute_rmse_psnr, compute_roi_rmse_psnr,
-    export_timelapse_gif, render_focus_compare_4x, render_rgba, TimelapseBg, TimelapseStats,
+    composite_checkerboard, composite_on_color, compute_l1_mae, compute_l1_mae_masked,
+    compute_rmse_psnr, compute_roi_rmse_psnr, export_timelapse_gif, render_focus_compare_4x,
+    render_rgba, TimelapseBg, TimelapseStats,
 };
 pub use templates::{
     build_template, list_templates, TemplateConfig, TemplateInfo, TemplateKind, TemplateResult,

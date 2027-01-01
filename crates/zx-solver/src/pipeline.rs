@@ -138,6 +138,12 @@ pub struct SolveOptions {
     pub project_name: String,
     #[serde(default)]
     pub sdf_rounds_override: Option<usize>,
+    /// 同形叠色混色栈与同心软腮红开关（`None` 时按预设自动：`Master` 默认开启，除非 `solid_only = true`；`Lean`/`Artisan` 默认关闭）
+    #[serde(default)]
+    pub tone_stack: Option<bool>,
+    /// 强制 100% 纯实色输出（`Master` 下禁用 `tone_stack` 同形混色与软腮红，回退全 `Transparency = 100`）
+    #[serde(default)]
+    pub solid_only: bool,
 }
 
 fn default_max_layers() -> usize {
@@ -170,7 +176,19 @@ impl Default for SolveOptions {
             skin_pink_alpha: 0,
             project_name: "诛仙绘境作品".to_string(),
             sdf_rounds_override: None,
+            tone_stack: None,
+            solid_only: false,
         }
+    }
+}
+
+impl SolveOptions {
+    /// 计算本轮求解是否启用同形混色栈 (`SameShapeColorStack`) 与同心软腮红。
+    pub fn effective_tone_stack(&self) -> bool {
+        if self.solid_only {
+            return false;
+        }
+        self.tone_stack.unwrap_or(self.preset == QualityPreset::Master)
     }
 }
 
@@ -1290,6 +1308,19 @@ impl OptCanvas {
                     } else {
                         self.target[i] = [tr, tg, tb, 0.0];
                     }
+                    self.weight[i] = self.weight[i].max(2.4);
+                }
+            }
+        }
+        if let Some([fx0, fy0, fx1, fy1]) = self.face_box {
+            let y0 = ((fy0 as f64 * self.scale).floor().max(0.0) as usize).min(self.h);
+            let y1 = ((fy1 as f64 * self.scale).ceil().max(0.0) as usize).min(self.h);
+            let x0 = ((fx0 as f64 * self.scale).floor().max(0.0) as usize).min(self.w);
+            let x1 = ((fx1 as f64 * self.scale).ceil().max(0.0) as usize).min(self.w);
+            for y in y0..y1 {
+                let row = y * self.w;
+                for x in x0..x1 {
+                    self.weight[row + x] = self.weight[row + x].max(1.55);
                 }
             }
         }
@@ -1337,6 +1368,9 @@ impl OptCanvas {
 
     #[inline]
     fn angularity_at(&self, cx: f64, cy: f64) -> f32 {
+        if self.angularity_map.is_empty() {
+            return 0.72;
+        }
         let ix = ((cx * self.scale).round() as usize).min(self.w - 1);
         let iy = ((cy * self.scale).round() as usize).min(self.h - 1);
         self.angularity_map[iy * self.w + ix]
@@ -1474,6 +1508,9 @@ impl OptCanvas {
     }
 
     fn local_cel_palette_mask(&self, cx: f64, cy: f64, sx: f64, sy: f64, pad_full: f64) -> [bool; 20] {
+        if self.cel_palette_idx.is_empty() {
+            return [true; 20];
+        }
         let mut present = [false; 20];
         let half = 0.5 * sx.hypot(sy) + pad_full;
         let x0 = (((cx - half) * self.scale).floor() as i32).clamp(0, self.w as i32 - 1) as usize;
@@ -1807,6 +1844,57 @@ impl OptCanvas {
         } else {
             10.0 * ((255.0 * 255.0) / mse).log10()
         }
+    }
+
+    /// 计算面部 ROI 局部 PSNR（`face_box.is_none()` 时安全返回 `None`）。
+    fn compute_face_roi_psnr(&self, cur: &[[f32; 4]]) -> Option<f64> {
+        let [fx0, fy0, fx1, fy1] = self.face_box?;
+        let x0 = ((fx0 as f64 * self.scale).floor() as usize).min(self.w);
+        let y0 = ((fy0 as f64 * self.scale).floor() as usize).min(self.h);
+        let x1 = ((fx1 as f64 * self.scale).ceil() as usize).min(self.w);
+        let y1 = ((fy1 as f64 * self.scale).ceil() as usize).min(self.h);
+        if x1 <= x0 || y1 <= y0 || cur.len() != self.w * self.h {
+            return None;
+        }
+        let inv_cr = 1.0 / CR;
+        let inv_cg = 1.0 / CG;
+        let inv_cb = 1.0 / CB;
+        let inv_lam = if self.transparent_mode && self.lambda_alpha > 1e-4 {
+            1.0 / self.lambda_alpha
+        } else {
+            0.0
+        };
+        let db2 = self.db_rgb[0] * self.db_rgb[0]
+            + self.db_rgb[1] * self.db_rgb[1]
+            + self.db_rgb[2] * self.db_rgb[2];
+
+        let mut mse_sum = 0.0f64;
+        let mut cnt = 0usize;
+        for y in y0..y1 {
+            let row = y * self.w;
+            for x in x0..x1 {
+                let i = row + x;
+                let dr = (self.target[i][0] - cur[i][0]) * inv_cr;
+                let dg = (self.target[i][1] - cur[i][1]) * inv_cg;
+                let db = (self.target[i][2] - cur[i][2]) * inv_cb;
+                let mut e = (dr * dr + dg * dg + db * db) as f64;
+                if self.transparent_mode {
+                    let dt = (self.target[i][3] - cur[i][3]) * inv_lam;
+                    e += (db2 * dt * dt) as f64;
+                }
+                mse_sum += e;
+                cnt += 1;
+            }
+        }
+        if cnt == 0 {
+            return None;
+        }
+        let mse = mse_sum / (3.0 * cnt as f64);
+        Some(if mse < 1e-9 {
+            99.0
+        } else {
+            10.0 * ((255.0 * 255.0) / mse).log10()
+        })
     }
 
     fn compute_weighted_psnr(&self, cur: &[[f32; 4]]) -> f64 {
@@ -2186,7 +2274,7 @@ impl OptCanvas {
     }
 
     fn shape_allowed(&self, s: &Sticker) -> bool {
-        if s.shape_id == SHAPE_STAR {
+        if s.shape_id == SHAPE_STAR || s.shape_id == SHAPE_HEART {
             return false;
         }
         let (cx, cy) = s.center();
@@ -5827,6 +5915,761 @@ impl OptCanvas {
         }
         removed
     }
+
+    /// R1 & R3.2：在阶段 4 GPU 抛光结束后原位执行的 `fit_tones` 同形叠色升格 (`SameShapeColorStack`)。
+    /// 保证底层 (`tr=100`) 与顶层 (`tr in 6..=67`) 几何 0.000 偏差完全重合，且仅当在可见前景像素上
+    /// 严格降低对 `orig_1280` 的 L1 与 SSE 误差时才提交，绝不使用 `5 灰绿` 污染皮肤或白发。
+    fn fit_tones_color_stack(
+        &self,
+        all_layers: &mut Vec<ArtisanSticker>,
+        draft: &CelDraft,
+        locked_prefix: usize,
+        locked_suffix: usize,
+        max_total_layers: usize,
+    ) -> usize {
+        let avail_budget = max_total_layers.saturating_sub(all_layers.len());
+        if avail_budget == 0 || self.w != CANVAS_W as usize || self.h != CANVAS_H as usize {
+            return 0;
+        }
+        let n = all_layers.len();
+        let active_end = n.saturating_sub(locked_suffix);
+        if active_end <= locked_prefix {
+            return 0;
+        }
+        let raw_orig = draft.canvas_rgba.as_raw();
+        let npix = self.w * self.h;
+        let mut over_trans = vec![[0.0f32, 0.0, 0.0, 1.0]; npix];
+        let mut spans = Vec::with_capacity(512);
+        for k in (active_end..n).rev() {
+            self.blend_backward(&mut over_trans, &all_layers[k].sticker, &mut spans);
+        }
+
+        struct StackPlan {
+            layer_idx: usize,
+            top1_k: usize,
+            top1_tr: i32,
+            top2_opt: Option<(usize, i32)>,
+            rank_score: f64,
+        }
+
+        let inv_cr = 1.0f64 / CR as f64;
+        let inv_cg = 1.0f64 / CG as f64;
+        let inv_cb = 1.0f64 / CB as f64;
+        let mut plans: Vec<StackPlan> = Vec::new();
+
+        for i in (locked_prefix..active_end).rev() {
+            let item = &all_layers[i];
+            let s = &item.sticker;
+            let meta = &item.meta;
+
+            let is_coral_mouth_layer = s.transparency == 100
+                && !meta.locked
+                && meta.role == "roi_verified"
+                && (s.paster_id == 354530 || s.paster_id == 364326)
+                && draft.face.as_ref().and_then(|f| f.mouth_box).map_or(false, |mb| {
+                    let (cx_m, cy_m) = s.center();
+                    cx_m >= mb[0] as f64 - 16.0
+                        && cx_m <= mb[2] as f64 + 16.0
+                        && cy_m >= mb[1] as f64 - 14.0
+                        && cy_m <= mb[3] as f64 + 14.0
+                });
+
+            let eligible = is_coral_mouth_layer
+                || (s.transparency == 100
+                    && !meta.locked
+                    && !meta.is_glaze
+                    && !matches!(
+                        meta.group,
+                        SemanticGroup::Background
+                            | SemanticGroup::Frame
+                            | SemanticGroup::SkinGlaze
+                            | SemanticGroup::Eyes
+                    )
+                    && !matches!(
+                        meta.color_slot,
+                        ColorSlot::Background
+                            | ColorSlot::Frame
+                            | ColorSlot::Eyes
+                            | ColorSlot::Highlight
+                            | ColorSlot::Lineart
+                    )
+                    && !matches!(
+                        meta.role.as_str(),
+                        "roi_highlight"
+                            | "roi_verified"
+                            | "outline_under_fill"
+                            | "tone_stack"
+                            | "soft_blush"
+                            | "l0_bg_base"
+                            | "template_bg"
+                            | "template_frame"
+                    ));
+
+            if eligible {
+                if let Some(base_k) = paster_id_to_index(s.paster_id) {
+                    self.scan_spans(s, &mut spans);
+                    let mut vis_samples: Vec<([f64; 3], [f64; 3], f64, f64)> = Vec::new();
+                    let mut sum_w = 0.0f64;
+                    let mut t_sum = [0.0f64; 3];
+                    let c_base = [
+                        PALETTE_RGB[base_k][0] as f64,
+                        PALETTE_RGB[base_k][1] as f64,
+                        PALETTE_RGB[base_k][2] as f64,
+                    ];
+                    let mut sse_base = 0.0f64;
+                    let mut l1_base_sum = 0.0f64;
+
+                    for sp in &spans {
+                        let row = (sp.y as usize) * self.w;
+                        for x in sp.l as usize..sp.r as usize {
+                            let idx = row + x;
+                            if self.transparent_mode && self.fg_mask[idx] < 128 {
+                                continue;
+                            }
+                            let ov = over_trans[idx];
+                            let m = ov[3] as f64;
+                            if m <= 0.05 {
+                                continue;
+                            }
+                            let o = idx * 4;
+                            let orig_rgb = [
+                                raw_orig[o] as f64,
+                                raw_orig[o + 1] as f64,
+                                raw_orig[o + 2] as f64,
+                            ];
+                            let ov_rgb = [
+                                ov[0] as f64 * inv_cr,
+                                ov[1] as f64 * inv_cg,
+                                ov[2] as f64 * inv_cb,
+                            ];
+                            let wt = self.weight[idx] as f64;
+                            let er = ov_rgb[0] + m * c_base[0] - orig_rgb[0];
+                            let eg = ov_rgb[1] + m * c_base[1] - orig_rgb[1];
+                            let eb = ov_rgb[2] + m * c_base[2] - orig_rgb[2];
+                            sse_base += wt * (er * er + eg * eg + eb * eb);
+                            l1_base_sum += (er.abs() + eg.abs() + eb.abs()) / 3.0;
+
+                            let wm = wt * m;
+                            sum_w += wt * m * m;
+                            t_sum[0] += wm * (orig_rgb[0] - ov_rgb[0]);
+                            t_sum[1] += wm * (orig_rgb[1] - ov_rgb[1]);
+                            t_sum[2] += wm * (orig_rgb[2] - ov_rgb[2]);
+                            vis_samples.push((orig_rgb, ov_rgb, m, wt));
+                        }
+                    }
+
+                    let vis_cnt = vis_samples.len();
+                    if (vis_cnt >= 180 || (is_coral_mouth_layer && vis_cnt >= 50)) && sum_w > 1e-6 {
+                        let t_opt = [t_sum[0] / sum_w, t_sum[1] / sum_w, t_sum[2] / sum_w];
+                        let l1_base = l1_base_sum / vis_cnt as f64;
+
+                        // 结合 draft 语义标签与人脸/颈侧邻域，识别实际承担脸部/颈侧皮肤的贴片
+                        let (cx_s, cy_s) = s.center();
+                        let near_face_neck = draft.face.as_ref().map_or(false, |f| {
+                            let [fx0, fy0, fx1, fy1] = f.face_box;
+                            cx_s >= fx0 as f64 - 72.0
+                                && cx_s <= fx1 as f64 + 72.0
+                                && cy_s >= fy0 as f64 - 36.0
+                                && cy_s <= fy1 as f64 + 96.0
+                        });
+                        let mut skin_slot_hits = 0usize;
+                        let mut slot_samples = 0usize;
+                        for sp in &spans {
+                            let row = (sp.y as usize) * self.w;
+                            for x in (sp.l as usize..sp.r as usize).step_by(2) {
+                                let idx = row + x;
+                                if self.transparent_mode && self.fg_mask[idx] < 128 {
+                                    continue;
+                                }
+                                if over_trans[idx][3] <= 0.05 {
+                                    continue;
+                                }
+                                slot_samples += 1;
+                                if let Some(reg) = draft.label_map.get(idx).and_then(|&rid| {
+                                    if rid >= 0 {
+                                        draft.regions.get(rid as usize)
+                                    } else {
+                                        None
+                                    }
+                                }) {
+                                    if matches!(reg.slot, ColorSlot::Skin | ColorSlot::SkinShadow) {
+                                        skin_slot_hits += 1;
+                                    }
+                                }
+                            }
+                        }
+                        let base_lum = 0.299 * c_base[0] + 0.587 * c_base[1] + 0.114 * c_base[2];
+                        let covers_skin_region = slot_samples >= 40
+                            && skin_slot_hits * 100 >= slot_samples * 32
+                            && base_lum >= 130.0;
+                        let is_skin_or_face = matches!(
+                            meta.color_slot,
+                            ColorSlot::Skin | ColorSlot::SkinShadow
+                        ) || matches!(
+                            meta.group,
+                            SemanticGroup::FaceBase | SemanticGroup::FaceShadow
+                        ) || covers_skin_region;
+                        // 皮肤、人脸基底、下颌/颈侧阴影与发影区严禁 5 灰绿与 18 烟灰混色（防止灰泥块）
+                        let ban_5 = is_skin_or_face
+                            || near_face_neck
+                            || meta.color_slot == ColorSlot::HairShadow;
+                        let ban_18 = is_skin_or_face || near_face_neck;
+
+                        let sse_req_ratio = if is_coral_mouth_layer || is_skin_or_face {
+                            0.985
+                        } else {
+                            0.96
+                        };
+                        let sse_req_diff = if is_coral_mouth_layer {
+                            120.0
+                        } else if is_skin_or_face {
+                            600.0
+                        } else {
+                            1500.0
+                        };
+                        let l1_req_gain = if is_coral_mouth_layer || is_skin_or_face {
+                            0.20
+                        } else {
+                            0.60
+                        };
+
+                        let mut best_2: Option<(usize, i32, f64, f64, [f64; 3])> = None;
+                        for k2 in 0..20 {
+                            if k2 == base_k || (ban_5 && k2 == 5) || (ban_18 && k2 == 18) {
+                                continue;
+                            }
+                            if is_coral_mouth_layer && !matches!(k2, 0 | 2) {
+                                continue;
+                            }
+                            let c_top = [
+                                PALETTE_RGB[k2][0] as f64,
+                                PALETTE_RGB[k2][1] as f64,
+                                PALETTE_RGB[k2][2] as f64,
+                            ];
+                            let d = [
+                                c_top[0] - c_base[0],
+                                c_top[1] - c_base[1],
+                                c_top[2] - c_base[2],
+                            ];
+                            let d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                            if d2 < 25.0 {
+                                continue;
+                            }
+                            let num = (t_opt[0] - c_base[0]) * d[0]
+                                + (t_opt[1] - c_base[1]) * d[1]
+                                + (t_opt[2] - c_base[2]) * d[2];
+                            let alpha_opt = num / d2;
+                            if alpha_opt < 0.04 || alpha_opt > 0.80 {
+                                continue;
+                            }
+                            let tr0 = (alpha_opt * 100.0).round() as i32;
+                            let cands = [
+                                tr0.clamp(6, 67),
+                                (tr0 - 4).clamp(6, 67),
+                                (tr0 + 4).clamp(6, 67),
+                            ];
+                            for &tr_c in &cands {
+                                let a = tr_c as f64 * 0.01;
+                                let c_mix = [
+                                    a * c_top[0] + (1.0 - a) * c_base[0],
+                                    a * c_top[1] + (1.0 - a) * c_base[1],
+                                    a * c_top[2] + (1.0 - a) * c_base[2],
+                                ];
+                                let mut sse_a = 0.0f64;
+                                let mut l1_a_sum = 0.0f64;
+                                for &(orig_rgb, ov_rgb, m, wt) in &vis_samples {
+                                    let er = ov_rgb[0] + m * c_mix[0] - orig_rgb[0];
+                                    let eg = ov_rgb[1] + m * c_mix[1] - orig_rgb[1];
+                                    let eb = ov_rgb[2] + m * c_mix[2] - orig_rgb[2];
+                                    sse_a += wt * (er * er + eg * eg + eb * eb);
+                                    l1_a_sum += (er.abs() + eg.abs() + eb.abs()) / 3.0;
+                                }
+                                let l1_a = l1_a_sum / vis_cnt as f64;
+                                if sse_a < sse_base * sse_req_ratio
+                                    && sse_base - sse_a > sse_req_diff
+                                    && l1_a + l1_req_gain <= l1_base
+                                {
+                                    let gain = sse_base - sse_a;
+                                    if best_2.as_ref().map_or(true, |b| gain > b.2) {
+                                        best_2 = Some((k2, tr_c, gain, sse_a, c_mix));
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some((k2, tr1, gain2, sse2, c_mix2)) = best_2 {
+                            let mut top2_opt = None;
+                            let is_high_prio = is_skin_or_face
+                                || meta.color_slot == ColorSlot::HairShadow;
+                            if is_high_prio && vis_cnt >= 900 && avail_budget >= 4 {
+                                let l1_2: f64 = vis_samples
+                                    .iter()
+                                    .map(|&(orig_rgb, ov_rgb, m, _)| {
+                                        let er = (ov_rgb[0] + m * c_mix2[0] - orig_rgb[0]).abs();
+                                        let eg = (ov_rgb[1] + m * c_mix2[1] - orig_rgb[1]).abs();
+                                        let eb = (ov_rgb[2] + m * c_mix2[2] - orig_rgb[2]).abs();
+                                        (er + eg + eb) / 3.0
+                                    })
+                                    .sum::<f64>()
+                                    / vis_cnt as f64;
+                                let mut best_3: Option<(usize, i32, f64)> = None;
+                                for k3 in 0..20 {
+                                    if k3 == base_k
+                                        || k3 == k2
+                                        || (ban_5 && k3 == 5)
+                                        || (ban_18 && k3 == 18)
+                                    {
+                                        continue;
+                                    }
+                                    let c_top3 = [
+                                        PALETTE_RGB[k3][0] as f64,
+                                        PALETTE_RGB[k3][1] as f64,
+                                        PALETTE_RGB[k3][2] as f64,
+                                    ];
+                                    let d = [
+                                        c_top3[0] - c_mix2[0],
+                                        c_top3[1] - c_mix2[1],
+                                        c_top3[2] - c_mix2[2],
+                                    ];
+                                    let d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                                    if d2 < 25.0 {
+                                        continue;
+                                    }
+                                    let num = (t_opt[0] - c_mix2[0]) * d[0]
+                                        + (t_opt[1] - c_mix2[1]) * d[1]
+                                        + (t_opt[2] - c_mix2[2]) * d[2];
+                                    let a3_opt = num / d2;
+                                    if a3_opt < 0.05 || a3_opt > 0.48 {
+                                        continue;
+                                    }
+                                    let tr3 = (a3_opt * 100.0).round() as i32;
+                                    let tr3_c = tr3.clamp(6, 42);
+                                    let a3 = tr3_c as f64 * 0.01;
+                                    let c_mix3 = [
+                                        a3 * c_top3[0] + (1.0 - a3) * c_mix2[0],
+                                        a3 * c_top3[1] + (1.0 - a3) * c_mix2[1],
+                                        a3 * c_top3[2] + (1.0 - a3) * c_mix2[2],
+                                    ];
+                                    let mut sse3 = 0.0f64;
+                                    let mut l1_3_sum = 0.0f64;
+                                    for &(orig_rgb, ov_rgb, m, wt) in &vis_samples {
+                                        let er = ov_rgb[0] + m * c_mix3[0] - orig_rgb[0];
+                                        let eg = ov_rgb[1] + m * c_mix3[1] - orig_rgb[1];
+                                        let eb = ov_rgb[2] + m * c_mix3[2] - orig_rgb[2];
+                                        sse3 += wt * (er * er + eg * eg + eb * eb);
+                                        l1_3_sum += (er.abs() + eg.abs() + eb.abs()) / 3.0;
+                                    }
+                                    let l1_3 = l1_3_sum / vis_cnt as f64;
+                                    if sse3 < sse2 * 0.88
+                                        && l1_3 + 0.5 <= l1_2
+                                        && (sse_base - sse3) >= gain2 * 1.12
+                                    {
+                                        let g3 = sse2 - sse3;
+                                        if best_3.as_ref().map_or(true, |b| g3 > b.2) {
+                                            best_3 = Some((k3, tr3_c, g3));
+                                        }
+                                    }
+                                }
+                                if let Some((k3, tr3_c, _)) = best_3 {
+                                    top2_opt = Some((k3, tr3_c));
+                                }
+                            }
+                            let is_explicit_face_base =
+                                meta.group == SemanticGroup::FaceBase || meta.role == "face_base";
+                            let inside_face_box = draft.face.as_ref().map_or(false, |f| {
+                                let [fx0, fy0, fx1, fy1] = f.face_box;
+                                cx_s >= fx0 as f64 - 16.0
+                                    && cx_s <= fx1 as f64 + 16.0
+                                    && cy_s >= fy0 as f64 - 12.0
+                                    && cy_s <= fy1 as f64 + 16.0
+                            });
+                            let prio_w = if is_explicit_face_base
+                                || is_coral_mouth_layer
+                                || (is_skin_or_face && inside_face_box)
+                            {
+                                4.5
+                            } else if is_high_prio {
+                                1.85
+                            } else {
+                                1.0
+                            };
+                            plans.push(StackPlan {
+                                layer_idx: i,
+                                top1_k: k2,
+                                top1_tr: tr1,
+                                top2_opt,
+                                rank_score: gain2 * prio_w,
+                            });
+                        }
+                    }
+                }
+            }
+            self.blend_backward(&mut over_trans, &all_layers[i].sticker, &mut spans);
+        }
+
+        if plans.is_empty() {
+            return 0;
+        }
+        plans.sort_by(|a, b| b.rank_score.total_cmp(&a.rank_score));
+
+        let reserve_mcut = if draft.face.as_ref().and_then(|f| f.mouth_box).is_some() && avail_budget >= 2 {
+            1usize
+        } else {
+            0usize
+        };
+        let stack_budget = avail_budget.saturating_sub(reserve_mcut);
+        let mut selected: Vec<StackPlan> = Vec::new();
+        let mut used_budget = 0usize;
+        for mut p in plans {
+            if used_budget >= stack_budget {
+                break;
+            }
+            if p.top2_opt.is_some() && used_budget + 2 > stack_budget {
+                p.top2_opt = None;
+            }
+            used_budget += 1 + p.top2_opt.is_some() as usize;
+            selected.push(p);
+        }
+        // 按 layer_idx 降序原位插入，保证索引偏移零误差且底层/顶层紧邻零阻挡
+        selected.sort_by(|a, b| b.layer_idx.cmp(&a.layer_idx));
+        let mut added = 0usize;
+        let mut fb_tone_opt: Option<(usize, i32)> = None;
+        for p in &selected {
+            let base = &all_layers[p.layer_idx];
+            if base.meta.group == SemanticGroup::FaceBase || base.meta.role == "face_base" {
+                fb_tone_opt = Some((p.top1_k, p.top1_tr));
+            }
+        }
+        for p in selected {
+            let base = &all_layers[p.layer_idx];
+            let mut s1 = base.sticker.clone();
+            s1.paster_id = PALETTE_IDS[p.top1_k];
+            s1.transparency = p.top1_tr;
+            let meta1 = SemanticLayerMeta {
+                id: String::new(),
+                name: format!("{}·同形混色({}%)", base.meta.name, p.top1_tr),
+                group: base.meta.group,
+                color_slot: base.meta.color_slot.clone(),
+                visible: true,
+                locked: false,
+                is_glaze: false,
+                role: "tone_stack".to_string(),
+            };
+            if let Some((k3, tr3)) = p.top2_opt {
+                let mut s2 = base.sticker.clone();
+                s2.paster_id = PALETTE_IDS[k3];
+                s2.transparency = tr3;
+                let meta2 = SemanticLayerMeta {
+                    id: String::new(),
+                    name: format!("{}·三层混色({}%)", base.meta.name, tr3),
+                    group: base.meta.group,
+                    color_slot: base.meta.color_slot.clone(),
+                    visible: true,
+                    locked: false,
+                    is_glaze: false,
+                    role: "tone_stack".to_string(),
+                };
+                all_layers.insert(p.layer_idx + 1, ArtisanSticker { sticker: s2, meta: meta2 });
+                added += 1;
+            }
+            all_layers.insert(p.layer_idx + 1, ArtisanSticker { sticker: s1, meta: meta1 });
+            added += 1;
+        }
+        // 若 FaceBase 已获取浅桃混色，为嘴部 Paired Carve 中露出的 17 象牙白 m_cut 反切遮罩同步叠加同款混色顶层，消除嘴周白圈
+        if let (Some((fk, ftr)), Some(mbox)) = (fb_tone_opt, draft.face.as_ref().and_then(|f| f.mouth_box)) {
+            if all_layers.len() < max_total_layers {
+                let cur_end = all_layers.len().saturating_sub(locked_suffix);
+                let mut mcut_indices = Vec::new();
+                for idx_m in locked_prefix..cur_end {
+                    let it = &all_layers[idx_m];
+                    if it.meta.role == "roi_verified"
+                        && it.sticker.paster_id == 364341
+                        && it.sticker.transparency == 100
+                        && it.sticker.size_x <= 70.0
+                        && it.sticker.size_y <= 32.0
+                        && all_layers
+                            .get(idx_m + 1)
+                            .map_or(true, |nx| nx.meta.role != "tone_stack")
+                    {
+                        let (cx_m, cy_m) = it.sticker.center();
+                        if cx_m >= mbox[0] as f64 - 16.0
+                            && cx_m <= mbox[2] as f64 + 16.0
+                            && cy_m >= mbox[1] as f64 - 14.0
+                            && cy_m <= mbox[3] as f64 + 14.0
+                        {
+                            mcut_indices.push(idx_m);
+                        }
+                    }
+                }
+                for idx_m in mcut_indices.into_iter().rev() {
+                    if all_layers.len() >= max_total_layers {
+                        break;
+                    }
+                    let base = &all_layers[idx_m];
+                    let mut s_mc = base.sticker.clone();
+                    s_mc.paster_id = PALETTE_IDS[fk];
+                    s_mc.transparency = ftr;
+                    let meta_mc = SemanticLayerMeta {
+                        id: String::new(),
+                        name: format!("嘴周反切同形混色({}%)", ftr),
+                        group: SemanticGroup::FaceBase,
+                        color_slot: ColorSlot::Skin,
+                        visible: true,
+                        locked: false,
+                        is_glaze: false,
+                        role: "tone_stack".to_string(),
+                    };
+                    all_layers.insert(idx_m + 1, ArtisanSticker { sticker: s_mc, meta: meta_mc });
+                    added += 1;
+                }
+            }
+        }
+        added
+    }
+
+    /// R3.2：在确认脸颊自然粉红腮红梯度且非蒙眼/无颊区遮挡时，叠加 `3` 层同心缩圈 `0 樱粉 (354530)` 软腮红。
+    fn insert_concentric_soft_blush(
+        &self,
+        all_layers: &mut Vec<ArtisanSticker>,
+        draft: &CelDraft,
+        locked_prefix: usize,
+        locked_suffix: usize,
+        max_total_layers: usize,
+        verified_eye_count: usize,
+    ) -> usize {
+        if verified_eye_count == 0
+            || self.w != CANVAS_W as usize
+            || self.h != CANVAS_H as usize
+            || all_layers.len() + 3 > max_total_layers
+        {
+            return 0;
+        }
+        let Some(ref face) = draft.face else {
+            return 0;
+        };
+        let active_end = all_layers.len().saturating_sub(locked_suffix);
+        if active_end <= locked_prefix {
+            return 0;
+        }
+
+        // 插入位：紧贴在所有 Eyes / FrontHair / roi_* 保护层下方（覆盖全部皮肤底层与面部过渡色块之上）
+        let first_top = (locked_prefix..active_end)
+            .find(|&k| {
+                let m = &all_layers[k].meta;
+                matches!(m.group, SemanticGroup::Eyes | SemanticGroup::FrontHair)
+                    || matches!(m.role.as_str(), "roi_verified" | "roi_highlight")
+            })
+            .unwrap_or(active_end);
+        let insert_idx = first_top.clamp(locked_prefix, active_end);
+
+        let [fx0, fy0, fx1, fy1] = face.face_box;
+        let fw = (fx1.saturating_sub(fx0)) as f64;
+        let fh = (fy1.saturating_sub(fy0)) as f64;
+        if fw < 60.0 || fh < 60.0 {
+            return 0;
+        }
+
+        let raw_orig = draft.canvas_rgba.as_raw();
+        let sample_mean_rgb = |cx: f64, cy: f64, rx: f64, ry: f64| -> (f64, f64, f64, f64, usize, f64, f64) {
+            let x0 = (cx - rx).floor().max(0.0) as usize;
+            let x1 = ((cx + rx).ceil() as usize).min(self.w);
+            let y0 = (cy - ry).floor().max(0.0) as usize;
+            let y1 = ((cy + ry).ceil() as usize).min(self.h);
+            let mut sr = 0.0;
+            let mut sg = 0.0;
+            let mut sb = 0.0;
+            let mut tot = 0usize;
+            let mut dark = 0usize;
+            let mut pink_slash_cnt = 0usize;
+            let mut pink_sx = 0.0f64;
+            let mut pink_sy = 0.0f64;
+            for py in y0..y1 {
+                for px in x0..x1 {
+                    let idx = py * self.w + px;
+                    if self.fg_mask[idx] < 128 {
+                        continue;
+                    }
+                    let o = idx * 4;
+                    let r = raw_orig[o] as f64;
+                    let g = raw_orig[o + 1] as f64;
+                    let b = raw_orig[o + 2] as f64;
+                    let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+                    if lum < 130.0 {
+                        dark += 1;
+                    } else {
+                        sr += r;
+                        sg += g;
+                        sb += b;
+                        if lum >= 180.0 && r - g >= 16.0 && r - b >= 20.0 {
+                            pink_slash_cnt += 1;
+                            pink_sx += px as f64 + 0.5;
+                            pink_sy += py as f64 + 0.5;
+                        }
+                    }
+                    tot += 1;
+                }
+            }
+            let light_cnt = tot.saturating_sub(dark).max(1) as f64;
+            let dark_frac = dark as f64 / tot.max(1) as f64;
+            let pcx = if pink_slash_cnt > 0 { pink_sx / pink_slash_cnt as f64 } else { cx };
+            let pcy = if pink_slash_cnt > 0 { pink_sy / pink_slash_cnt as f64 } else { cy };
+            (sr / light_cnt, sg / light_cnt, sb / light_cnt, dark_frac, pink_slash_cnt, pcx, pcy)
+        };
+
+        let (ref_r, ref_g, ref_b, _, _, _, _) = sample_mean_rgb(
+            fx0 as f64 + 0.50 * fw,
+            fy0 as f64 + 0.24 * fh,
+            0.14 * fw,
+            0.06 * fh,
+        );
+        let ref_rg = ref_r - ref_g;
+
+        let left_cheek = if let Some(le) = face.left_eye {
+            (
+                (le[0] + le[2]) as f64 * 0.5 - 0.02 * fw,
+                (le[3] as f64 + 0.13 * fh).min(fy1 as f64 - 0.24 * fh),
+            )
+        } else {
+            (fx0 as f64 + 0.27 * fw, fy0 as f64 + 0.56 * fh)
+        };
+        let right_cheek = if let Some(re) = face.right_eye {
+            (
+                (re[0] + re[2]) as f64 * 0.5 + 0.02 * fw,
+                (re[3] as f64 + 0.13 * fh).min(fy1 as f64 - 0.24 * fh),
+            )
+        } else {
+            (fx0 as f64 + 0.73 * fw, fy0 as f64 + 0.56 * fh)
+        };
+
+        let npix = self.w * self.h;
+        let mut under = vec![self.init_px; npix];
+        let mut spans = Vec::with_capacity(512);
+        for item in &all_layers[..insert_idx] {
+            self.blend_forward(&mut under, &item.sticker, &mut spans);
+        }
+        let mut over_trans = vec![[0.0f32, 0.0, 0.0, 1.0]; npix];
+        for item in all_layers[insert_idx..].iter().rev() {
+            self.blend_backward(&mut over_trans, &item.sticker, &mut spans);
+        }
+
+        let inv_cr = 1.0f64 / CR as f64;
+        let inv_cg = 1.0f64 / CG as f64;
+        let inv_cb = 1.0f64 / CB as f64;
+        let rot = face.eye_tilt_deg.round() as i32;
+        let w0_grad = (fw * 0.24).clamp(24.0, 96.0);
+        let h0_grad = (fh * 0.14).clamp(16.0, 56.0);
+        let mut to_insert: Vec<ArtisanSticker> = Vec::new();
+
+        for (side_idx, (ccx, ccy)) in [left_cheek, right_cheek].into_iter().enumerate() {
+            if all_layers.len() + to_insert.len() + 3 > max_total_layers {
+                break;
+            }
+            let (cr, cg, cb, dark_frac, pink_cnt, pink_cx, pink_cy) =
+                sample_mean_rgb(ccx, ccy, w0_grad * 0.35, h0_grad * 0.35);
+            let has_grad_blush = (cr - cg) - ref_rg >= 5.5 && cr > cg + 8.0 && cr > cb + 12.0;
+            let has_slash_blush = pink_cnt >= 8 && cr >= cg + 4.0 && cr >= cb + 8.0;
+            if dark_frac >= 0.28
+                || (!has_grad_blush && !has_slash_blush)
+                || ref_r + ref_g + ref_b < 200.0
+            {
+                continue;
+            }
+
+            let (use_cx, use_cy, use_w0, use_h0, use_trs) = if has_slash_blush {
+                (
+                    pink_cx,
+                    pink_cy,
+                    (fw * 0.22).clamp(24.0, 38.0),
+                    (fh * 0.12).clamp(12.0, 16.0),
+                    [15i32, 12, 9],
+                )
+            } else {
+                (ccx, ccy, w0_grad, h0_grad, [13i32, 11, 9])
+            };
+
+            let mut rings = Vec::with_capacity(3);
+            for (ri, &tr) in use_trs.iter().enumerate() {
+                let scale_k = 0.78f64.powi(ri as i32);
+                let mut s = Sticker::new_centered(
+                    SHAPE_ELLIPSE,
+                    354530,
+                    use_cx + (ri as f64 - 1.0) * 0.35,
+                    use_cy,
+                    (use_w0 * scale_k).max(12.0),
+                    (use_h0 * scale_k).max(MIN_SIZE),
+                    rot,
+                    tr,
+                );
+                clamp_sticker(&mut s);
+                rings.push(s);
+            }
+
+            // 模拟叠合后对 orig_1280 误差净改善校验
+            self.scan_spans(&rings[0], &mut spans);
+            let mut before_sse = 0.0f64;
+            let mut after_sse = 0.0f64;
+            let mut cur_local = under.clone();
+            let mut ring_sp = Vec::with_capacity(256);
+            for rs in &rings {
+                self.blend_forward(&mut cur_local, rs, &mut ring_sp);
+            }
+            for sp in &spans {
+                let row = (sp.y as usize) * self.w;
+                for x in sp.l as usize..sp.r as usize {
+                    let idx = row + x;
+                    if self.transparent_mode && self.fg_mask[idx] < 128 {
+                        continue;
+                    }
+                    let ov = over_trans[idx];
+                    let m = ov[3] as f64;
+                    if m <= 0.10 {
+                        continue;
+                    }
+                    let o = idx * 4;
+                    let or = raw_orig[o] as f64;
+                    let og = raw_orig[o + 1] as f64;
+                    let ob = raw_orig[o + 2] as f64;
+                    let wt = self.weight[idx] as f64;
+
+                    let bu = under[idx];
+                    let br = (ov[0] + ov[3] * bu[0]) as f64 * inv_cr - or;
+                    let bg = (ov[1] + ov[3] * bu[1]) as f64 * inv_cg - og;
+                    let bb = (ov[2] + ov[3] * bu[2]) as f64 * inv_cb - ob;
+                    before_sse += wt * (br * br + bg * bg + bb * bb);
+
+                    let au = cur_local[idx];
+                    let ar = (ov[0] + ov[3] * au[0]) as f64 * inv_cr - or;
+                    let ag = (ov[1] + ov[3] * au[1]) as f64 * inv_cg - og;
+                    let ab = (ov[2] + ov[3] * au[2]) as f64 * inv_cb - ob;
+                    after_sse += wt * (ar * ar + ag * ag + ab * ab);
+                }
+            }
+
+            if after_sse + 120.0 < before_sse {
+                for (ri, s) in rings.into_iter().enumerate() {
+                    to_insert.push(ArtisanSticker {
+                        sticker: s,
+                        meta: SemanticLayerMeta {
+                            id: String::new(),
+                            name: format!("同心软腮红 #{}-{}", side_idx + 1, ri + 1),
+                            group: SemanticGroup::FaceShadow,
+                            color_slot: ColorSlot::SkinShadow,
+                            visible: true,
+                            locked: false,
+                            is_glaze: false,
+                            role: "soft_blush".to_string(),
+                        },
+                    });
+                }
+            }
+        }
+
+        let added = to_insert.len();
+        if added > 0 {
+            all_layers.splice(insert_idx..insert_idx, to_insert);
+        }
+        added
+    }
 }
 
 /// 《诛仙绘境》核心画师引擎（封装 `wgpu` DX12/Vulkan `GpuCanvasSession` 加速器与纯实色遮挡求解管线）。
@@ -5977,8 +6820,14 @@ impl ArtisanEngine {
             deferred_die_cut.truncate(dc_cap);
         }
 
+        let use_tone_stack = opts.effective_tone_stack();
+        let tone_reserve = if use_tone_stack && target_total >= 120 {
+            (target_total / 14).clamp(16, 28)
+        } else {
+            0
+        };
         let smooth_budget = target_total
-            .saturating_sub(tpl_used + deferred_die_cut.len())
+            .saturating_sub(tpl_used + deferred_die_cut.len() + tone_reserve)
             .max(1);
         let smooth_cfg = SmoothEngineConfig {
             solver_mode: opts.solver_mode,
@@ -5987,6 +6836,7 @@ impl ArtisanEngine {
             max_layers: smooth_budget,
             seed: 20250401,
             allow_polish: true,
+            ..Default::default()
         };
 
         let mut on_smooth_prog = |cur: usize, tot: usize| {
@@ -6049,13 +6899,26 @@ impl ArtisanEngine {
                 is_highlight_vec[hi] = true;
             }
         }
+        let mut is_outline_vec = vec![false; smooth_out.stickers.len()];
+        for &oi in &smooth_out.outline_indices {
+            if oi < is_outline_vec.len() {
+                is_outline_vec[oi] = true;
+            }
+        }
+        let mut is_face_base_vec = vec![false; smooth_out.stickers.len()];
+        for &fi in &smooth_out.face_base_indices {
+            if fi < is_face_base_vec.len() {
+                is_face_base_vec[fi] = true;
+            }
+        }
 
         let mut protected_layer_indices: Vec<usize> = Vec::new();
+        let mut outline_layer_indices: Vec<usize> = Vec::new();
         for (si, mut sticker) in smooth_out.stickers.into_iter().enumerate() {
             if all_layers.len() + locked_suffix >= target_total {
                 break;
             }
-            if opts.skin_pink_alpha == 0 {
+            if opts.skin_pink_alpha == 0 && !use_tone_stack {
                 sticker.transparency = 100;
             }
             if let Some([sx0, sy0, sx1, sy1]) = clip_box {
@@ -6085,6 +6948,8 @@ impl ArtisanEngine {
 
             let is_prot = is_protected_vec[si];
             let is_hi = is_highlight_vec[si];
+            let is_ouf = is_outline_vec[si];
+            let is_fb = is_face_base_vec[si];
             let is_full_bg = si == 0
                 && effective_bg_mode == BgMode::Keep
                 && sticker.size_x >= CANVAS_W as f64 - 2.0
@@ -6093,6 +6958,9 @@ impl ArtisanEngine {
             let layer_idx = all_layers.len();
             if is_prot {
                 protected_layer_indices.push(layer_idx);
+            }
+            if is_ouf {
+                outline_layer_indices.push(layer_idx);
             }
             all_layers.push(ArtisanSticker {
                 sticker,
@@ -6104,6 +6972,10 @@ impl ArtisanEngine {
                         "实测眼神高光".to_string()
                     } else if is_prot {
                         "实测五官与微件".to_string()
+                    } else if is_ouf {
+                        "底框先行轮廓层".to_string()
+                    } else if is_fb {
+                        "独立人脸光滑基底".to_string()
                     } else {
                         format!("光滑几何贴片 #{si}")
                     },
@@ -6111,6 +6983,8 @@ impl ArtisanEngine {
                         SemanticGroup::Background
                     } else if is_prot {
                         SemanticGroup::Eyes
+                    } else if is_fb {
+                        SemanticGroup::FaceBase
                     } else {
                         SemanticGroup::Other
                     },
@@ -6120,6 +6994,10 @@ impl ArtisanEngine {
                         ColorSlot::Highlight
                     } else if is_prot {
                         ColorSlot::Eyes
+                    } else if is_ouf {
+                        ColorSlot::Lineart
+                    } else if is_fb {
+                        ColorSlot::Skin
                     } else {
                         ColorSlot::OutfitMain
                     },
@@ -6132,6 +7010,10 @@ impl ArtisanEngine {
                         "roi_highlight".to_string()
                     } else if is_prot {
                         "roi_verified".to_string()
+                    } else if is_ouf {
+                        "outline_under_fill".to_string()
+                    } else if is_fb {
+                        "face_base".to_string()
                     } else {
                         "smooth_layer".to_string()
                     },
@@ -6156,7 +7038,7 @@ impl ArtisanEngine {
         }
 
         // 2. 构建以原始对齐 1280×960 像素为目标的 `OptCanvas`，
-        //    在 Master 档下执行 RTX 4090 GPU 可微连续 SDF 亚像素最终抛光（--cpu-only 走 Rayon 同构回退）
+        //    执行 1280×960 GPU 可微连续 SDF 亚像素最终抛光（--cpu-only 走 Rayon 同构回退）
         let mut oc_full = if opts.preset == QualityPreset::Master {
             OptCanvas::from_raw_orig(
                 draft,
@@ -6180,15 +7062,14 @@ impl ArtisanEngine {
         };
         oc_full.apply_hybrid_eye_boxes(draft, &smooth_out.verified_eye_boxes);
 
-        if opts.preset == QualityPreset::Master
-            && all_layers.len() > locked_prefix + locked_suffix + 2
-        {
-            for &pi in &protected_layer_indices {
+        if all_layers.len() > locked_prefix + locked_suffix + 2 {
+            for &pi in protected_layer_indices.iter().chain(outline_layer_indices.iter()) {
                 if pi < all_layers.len() {
                     all_layers[pi].meta.locked = true;
                 }
             }
-            let sess_full = if !opts.cpu_only && self.accelerator.is_gpu_active() {
+            let gpu_active = !opts.cpu_only && self.accelerator.is_gpu_active();
+            let sess_full = if gpu_active {
                 self.accelerator.create_canvas_session(
                     oc_full.w as u32,
                     oc_full.h as u32,
@@ -6199,14 +7080,21 @@ impl ArtisanEngine {
             } else {
                 None
             };
-            let rounds = opts.sdf_rounds_override.unwrap_or(1).clamp(1, 3);
-            let adam_steps = if opts.cpu_only { 6 } else { 8 };
-            let mut best_psnr = {
-                let c0 = oc_full.render_all(
-                    &all_layers.iter().map(|x| x.sticker.clone()).collect::<Vec<_>>(),
-                );
-                oc_full.compute_psnr(&c0)
+            let (default_rounds, adam_steps) = match opts.preset {
+                QualityPreset::Lean => (1usize, 6usize),
+                QualityPreset::Artisan => (if gpu_active { 2 } else { 1 }, 8usize),
+                QualityPreset::Master => (
+                    if opts.cpu_only { 2 } else { 4 },
+                    if opts.cpu_only { 8 } else { 20 },
+                ),
             };
+            let rounds = opts.sdf_rounds_override.unwrap_or(default_rounds).clamp(1, 5);
+            let c0 = oc_full.render_all(
+                &all_layers.iter().map(|x| x.sticker.clone()).collect::<Vec<_>>(),
+            );
+            let mut best_psnr = oc_full.compute_psnr(&c0);
+            let mut best_face_psnr = oc_full.compute_face_roi_psnr(&c0);
+
             for r in 0..rounds {
                 let snapshot = all_layers.clone();
                 let _ = oc_full.gpu_adam_joint_refine(
@@ -6224,11 +7112,19 @@ impl ArtisanEngine {
                     &all_layers.iter().map(|x| x.sticker.clone()).collect::<Vec<_>>(),
                 );
                 let psnr_r = oc_full.compute_psnr(&cur_r);
-                if psnr_r + 0.05 < best_psnr {
+                let face_psnr_r = oc_full.compute_face_roi_psnr(&cur_r);
+                let face_degraded = match (face_psnr_r, best_face_psnr) {
+                    (Some(fr), Some(bf)) => fr + 0.08 < bf,
+                    _ => false,
+                };
+                if psnr_r + 0.05 < best_psnr || face_degraded {
                     all_layers = snapshot;
                     break;
                 }
                 best_psnr = psnr_r;
+                if let Some(fr) = face_psnr_r {
+                    best_face_psnr = Some(best_face_psnr.map_or(fr, |bf| bf.max(fr)));
+                }
                 progress_cb(SolveProgress {
                     stage: "stage4_sdf".into(),
                     stage_name: "1280×960 GPU 可微 SDF 亚像素最终抛光".into(),
@@ -6246,7 +7142,7 @@ impl ArtisanEngine {
                     ),
                 });
             }
-            for &pi in &protected_layer_indices {
+            for &pi in protected_layer_indices.iter().chain(outline_layer_indices.iter()) {
                 if pi < all_layers.len() {
                     all_layers[pi].meta.locked = false;
                 }
@@ -6262,6 +7158,7 @@ impl ArtisanEngine {
                 || item.meta.group == SemanticGroup::Frame
                 || item.meta.group == SemanticGroup::SkinGlaze
                 || item.meta.role == "roi_verified"
+                || item.meta.role == "face_base"
             {
                 continue;
             }
@@ -6338,6 +7235,26 @@ impl ArtisanEngine {
             }
         }
 
+        // 在阶段 4 GPU 抛光结束且语义槽归属完成后，原位执行 fit_tones 同形叠色升格 + 同心软腮红
+        // （100% 保证底层与顶层几何 0.000 偏差完全重合，绝不拆开 SameShapeColorStack）
+        if use_tone_stack && all_layers.len() < target_total {
+            let _blush_added = oc_full.insert_concentric_soft_blush(
+                &mut all_layers,
+                draft,
+                locked_prefix,
+                locked_suffix,
+                target_total,
+                smooth_out.verified_eye_count,
+            );
+            let _tone_added = oc_full.fit_tones_color_stack(
+                &mut all_layers,
+                draft,
+                locked_prefix,
+                locked_suffix,
+                target_total,
+            );
+        }
+
         // 显式启用 --skin-glaze > 0 且存在足够剩余配额时才介入可控肤色罩层（此时 FaceBase 已归属完成）
         if opts.skin_pink_alpha > 0 && all_layers.len() < target_total {
             let cap_with_glaze = target_total.saturating_sub(locked_suffix);
@@ -6386,7 +7303,9 @@ impl ArtisanEngine {
         let mut slot_primary: HashMap<String, i32> = HashMap::new();
 
         for (idx, mut item) in all_layers.into_iter().enumerate() {
-            if opts.skin_pink_alpha == 0 && !item.meta.is_glaze {
+            let keep_tone_alpha =
+                use_tone_stack && matches!(item.meta.role.as_str(), "tone_stack" | "soft_blush");
+            if opts.skin_pink_alpha == 0 && !item.meta.is_glaze && !keep_tone_alpha {
                 item.sticker.transparency = 100;
             }
             clamp_sticker(&mut item.sticker);
@@ -6442,9 +7361,10 @@ impl ArtisanEngine {
             template_id: tpl_id,
             color_slots: slot_primary,
             notes: format!(
-                "engine=smooth_engine, preset={:?}, mode={:?}, backend={}, orig_psnr={:.2}dB, eyes={}, mouths={}",
+                "engine=smooth_engine, preset={:?}, mode={:?}, tone_stack={}, backend={}, orig_psnr={:.2}dB, eyes={}, mouths={}",
                 opts.preset,
                 opts.solver_mode,
+                use_tone_stack,
                 self.accelerator.info().backend,
                 final_psnr,
                 smooth_out.verified_eye_count,
@@ -7872,8 +8792,11 @@ impl ArtisanEngine {
             );
         }
 
+        let use_tone_stack = opts.effective_tone_stack();
         for (i, l) in layers.iter_mut().enumerate() {
-            if opts.skin_pink_alpha == 0 && !l.meta.is_glaze {
+            let keep_tone_alpha =
+                use_tone_stack && matches!(l.meta.role.as_str(), "tone_stack" | "soft_blush");
+            if opts.skin_pink_alpha == 0 && !l.meta.is_glaze && !keep_tone_alpha {
                 l.sticker.transparency = 100;
             }
             clamp_sticker(&mut l.sticker);

@@ -84,9 +84,82 @@ pub struct AppState {
     pub model_tasks: RwLock<HashMap<String, Arc<JobChannel>>>,
 }
 
+fn dir_has_valid_onnx(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if p.is_file()
+            && p.extension()
+                .map(|e| e.eq_ignore_ascii_case("onnx"))
+                .unwrap_or(false)
+        {
+            if let Ok(meta) = ent.metadata() {
+                if meta.len() > 100 * 1024 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn resolve_desktop_models_dir(base_dir: &Path) -> PathBuf {
+    // 1. ZX_MODELS_DIR 环境变量优先
+    if let Ok(env_dir) = std::env::var("ZX_MODELS_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_dir() {
+                return p;
+            }
+        }
+    }
+    // 2. base_dir/models（兼容绿色便携包）
+    let base_models = base_dir.join("models");
+    if dir_has_valid_onnx(&base_models) {
+        return base_models;
+    }
+    // 3. <cwd>/models 及向上最多 3 级
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut cur: Option<&Path> = Some(cwd.as_path());
+        for _ in 0..=3 {
+            if let Some(dir) = cur {
+                let cand = dir.join("models");
+                if dir_has_valid_onnx(&cand) {
+                    return cand;
+                }
+                cur = dir.parent();
+            } else {
+                break;
+            }
+        }
+    }
+    // 4. <exe_dir>/models 及向上最多 4 级
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..=4 {
+            if let Some(dir) = cur {
+                let cand = dir.join("models");
+                if dir_has_valid_onnx(&cand) {
+                    return cand;
+                }
+                cur = dir.parent();
+            } else {
+                break;
+            }
+        }
+    }
+    base_models
+}
+
 impl AppState {
     pub fn new(base_dir: PathBuf, headless: bool) -> Self {
-        let models_dir = base_dir.join("models");
+        let models_dir = resolve_desktop_models_dir(&base_dir);
         let config_path = base_dir.join("user_config.json");
         let engine = Arc::new(ArtisanEngine::new(false));
         let cpu_threads = rayon::current_num_threads();
@@ -243,7 +316,7 @@ fn parse_preset(s: &str) -> QualityPreset {
     match s.to_ascii_lowercase().as_str() {
         "lean" | "fast" => QualityPreset::Lean,
         "master" | "ultra" => QualityPreset::Master,
-        "artisan" | "standard" => QualityPreset::Artisan,
+        "artisan" | "balanced" | "standard" => QualityPreset::Artisan,
         _ => QualityPreset::Artisan,
     }
 }
@@ -526,6 +599,10 @@ struct GenerateReq {
     #[serde(default)]
     soft_gradient: bool,
     #[serde(default)]
+    tone_stack: Option<bool>,
+    #[serde(default)]
+    solid_only: bool,
+    #[serde(default)]
     cpu_only: bool,
 }
 fn default_name() -> String {
@@ -575,6 +652,9 @@ async fn api_generate(
         skin_pink_alpha: req.skin_glaze_alpha.clamp(0, 35),
         project_name: req.name.clone(),
         sdf_rounds_override: None,
+        tone_stack: req.tone_stack,
+        solid_only: req.solid_only,
+        ..Default::default()
     };
 
     let engine = state.engine.clone();

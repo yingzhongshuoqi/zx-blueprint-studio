@@ -345,7 +345,7 @@ pub async fn stylize_image_via_api(
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(180))
-        .user_agent("ZX-Blueprint-Studio/1.0")
+        .user_agent(concat!("ZX-Blueprint-Studio/", env!("CARGO_PKG_VERSION")))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 

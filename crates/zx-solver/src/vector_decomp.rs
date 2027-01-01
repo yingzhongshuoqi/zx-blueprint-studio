@@ -964,32 +964,7 @@ fn fit_best_clean_primitive(
         }
     }
 
-    if allow_rare_icon_shapes && best_comp.len() >= 120 && best_comp.len() <= 1600 {
-        let (_, clean_hit, clean_out) =
-            score_primitive_on_trimask(&best_s, tm, uncovered, 1, 1.0, protect_boxes);
-        let clean_iou = clean_hit as f64 / (best_comp.len() + clean_out).max(1) as f64;
-        for &rare_sh in &[SHAPE_HEART, SHAPE_STAR] {
-            let mut c = Sticker::new_centered(
-                rare_sh,
-                paster_id,
-                obb_cx,
-                obb_cy,
-                obb_w.max(24.0),
-                obb_h.max(24.0),
-                base_rot,
-                100,
-            );
-            clamp_sticker(&mut c);
-            let (sc, hit, out) =
-                score_primitive_on_trimask(&c, tm, uncovered, 1, 1.0, protect_boxes);
-            let rare_iou = hit as f64 / (best_comp.len() + out).max(1) as f64;
-            if rare_iou >= clean_iou + 0.18 && sc > best_score {
-                best_score = sc;
-                best_s = c;
-                best_hit = hit;
-            }
-        }
-    }
+    let _ = allow_rare_icon_shapes;
 
     if best_hit < 20 || best_score <= 14.0 {
         return None;
@@ -2369,113 +2344,9 @@ fn fit_smooth_primitive(
         }
     }
 
-    let obb_aspect = obb_w / obb_h.max(1.0);
-    let obb_fill = (best_comp.len() as f64) / (obb_w * obb_h).max(1.0);
-    if allow_rare_icon
-        && best_comp.len() >= 140
-        && best_comp.len() <= 26_000
-        && (0.70..=1.42).contains(&obb_aspect)
-        && obb_fill <= 0.74
-    {
-        let (_, clean_hit, clean_out) =
-            score_primitive_on_trimask(&best_s, tm, uncovered, 1, 1.0, protect_boxes);
-        let clean_iou = clean_hit as f64 / (best_comp.len() + clean_out).max(1) as f64;
-        let sq_sz = (obb_w.max(obb_h) * 1.06).max(22.0);
-        let mut best_star: Option<(Sticker, f64, usize, f64)> = None;
-        let mut best_heart: Option<(Sticker, f64, usize, f64)> = None;
-        for &rare_sh in &[SHAPE_STAR, SHAPE_HEART] {
-            let rots: &[i32] = if rare_sh == SHAPE_STAR {
-                &[0, 6, 12, 18, 24, 30, 36, 42, 48, 54, 60, 66]
-            } else {
-                &[0, 15, 345]
-            };
-            for &rot_off in rots {
-                let rot = if rare_sh == SHAPE_STAR {
-                    rot_off
-                } else {
-                    (base_rot + rot_off).rem_euclid(360)
-                };
-                for &(sw, sh_d) in &[
-                    (obb_w.max(20.0), obb_h.max(20.0)),
-                    (sq_sz, sq_sz),
-                    (sq_sz * 1.14, sq_sz * 1.14),
-                ] {
-                    let mut c = Sticker::new_centered(
-                        rare_sh, paster_id, obb_cx, obb_cy, sw, sh_d, rot, 100,
-                    );
-                    clamp_sticker(&mut c);
-                    let (sc, hit, out) =
-                        score_primitive_on_trimask(&c, tm, uncovered, 1, 1.0, protect_boxes);
-                    let iou = hit as f64 / (best_comp.len() + out).max(1) as f64;
-                    if rare_sh == SHAPE_STAR {
-                        if best_star.as_ref().map(|r| iou > r.3).unwrap_or(true) {
-                            best_star = Some((c, sc, hit, iou));
-                        }
-                    } else if best_heart.as_ref().map(|r| iou > r.3).unwrap_or(true) {
-                        best_heart = Some((c, sc, hit, iou));
-                    }
-                }
-            }
-        }
-        let mut star_is_real = false;
-        let mut heart_is_real = false;
-        if let Some(ref st) = best_star {
-            if st.3 >= clean_iou - 0.05 && st.3 >= 0.65 && obb_fill <= 0.68 {
-                star_is_real = true;
-            }
-        }
-        if !star_is_real {
-            if let Some(ref ht) = best_heart {
-                if ht.3 >= clean_iou + 0.07 && ht.3 >= 0.74 {
-                    heart_is_real = true;
-                }
-            }
-        }
-        let best_rare = if star_is_real {
-            best_star
-        } else if heart_is_real {
-            best_heart
-        } else {
-            None
-        };
-        if let Some((mut rc, mut rsc, mut rhit, mut riou)) = best_rare {
-            for &(d, dr) in &[(6.0f64, 5i32), (2.5, 2), (1.0, 1)] {
-                let (cx, cy) = rc.center();
-                let props = [
-                    Sticker::new_centered(rc.shape_id, paster_id, cx + d, cy, rc.size_x, rc.size_y, rc.rotation, 100),
-                    Sticker::new_centered(rc.shape_id, paster_id, cx - d, cy, rc.size_x, rc.size_y, rc.rotation, 100),
-                    Sticker::new_centered(rc.shape_id, paster_id, cx, cy + d, rc.size_x, rc.size_y, rc.rotation, 100),
-                    Sticker::new_centered(rc.shape_id, paster_id, cx, cy - d, rc.size_x, rc.size_y, rc.rotation, 100),
-                    Sticker::new_centered(rc.shape_id, paster_id, cx, cy, (rc.size_x + d * 1.4).max(18.0), (rc.size_y + d * 1.4).max(18.0), rc.rotation, 100),
-                    Sticker::new_centered(rc.shape_id, paster_id, cx, cy, (rc.size_x - d * 1.4).max(18.0), (rc.size_y - d * 1.4).max(18.0), rc.rotation, 100),
-                    Sticker::new_centered(rc.shape_id, paster_id, cx, cy, rc.size_x, rc.size_y, (rc.rotation + dr).rem_euclid(360), 100),
-                    Sticker::new_centered(rc.shape_id, paster_id, cx, cy, rc.size_x, rc.size_y, (rc.rotation - dr).rem_euclid(360), 100),
-                ];
-                for mut cand in props {
-                    clamp_sticker(&mut cand);
-                    let (sc, hit, out) =
-                        score_primitive_on_trimask(&cand, tm, uncovered, 1, 1.0, protect_boxes);
-                    let iou = hit as f64 / (best_comp.len() + out).max(1) as f64;
-                    if iou > riou + 0.002 {
-                        rc = cand;
-                        rsc = sc;
-                        rhit = hit;
-                        riou = iou;
-                    }
-                }
-            }
-            if (rc.shape_id == SHAPE_STAR
-                && riou >= clean_iou - 0.05
-                && riou >= 0.66
-                && obb_fill <= 0.68)
-                || (rc.shape_id == SHAPE_HEART && riou >= clean_iou + 0.07 && riou >= 0.74)
-            {
-                best_s = rc;
-                best_score = rsc;
-                best_hit = rhit;
-            }
-        }
-    }
+    let _ = allow_rare_icon;
+    let _ = peak_r;
+    // 全求解链路严格禁用 SHAPE_STAR 与 SHAPE_HEART 噪点/伪心图元
 
     if best_hit < 24 || best_score <= 16.0 {
         return None;
@@ -7173,8 +7044,18 @@ pub fn seed_smooth_band_regions_with_outlines(
             && !prims.is_empty()
             && out.len() + prims.len() * 2 <= max_layers;
         if want_outline {
-            let outlines =
-                build_concentric_offset_stickers(&prims, expand_px, draft.lineart_paster_id);
+            // Outline-Under-Fill 底框先行：对强深色轮廓闭环体优先垫置放大 14..18px（半径外扩 ~7.5px）的炭黑/栗褐底框
+            let ouf_expand = if reg.area >= 2_400 {
+                expand_px.max(7.5).min(9.0)
+            } else {
+                expand_px
+            };
+            let ouf_pid = if matches!(draft.lineart_paster_id, 364343 | 364328) {
+                draft.lineart_paster_id
+            } else {
+                364343
+            };
+            let outlines = build_concentric_offset_stickers(&prims, ouf_expand, ouf_pid);
             for (pi, o_s) in outlines.into_iter().enumerate() {
                 if transparent_mode && outline_spills_outside_fg(&o_s, &draft.fg_mask) {
                     continue;

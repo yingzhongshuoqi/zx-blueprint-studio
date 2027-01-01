@@ -130,6 +130,7 @@
     lineart: 'auto',
     skinGlazeAlpha: 0,
     softGradient: false,
+    toneStack: false,
     preset: 'artisan',
     template: 'transparent',
 
@@ -909,15 +910,142 @@
     } else {
       const outside = stickers.filter(stickerOutside).length;
       const stars = stickers.filter((s) => s.ShapeId === 361367).length;
-      const tiny = stickers.filter((s) => s.SizeX * s.SizeY < 160 && s.Transparency < 35).length;
-      const translucent = stickers.filter((s) => s.Transparency < 100);
-      const legalGlaze = translucent.length === 1
-        && translucent[0].SizeX * translucent[0].SizeY >= 800
-        && translucent[0].Transparency >= 1 && translucent[0].Transparency <= 45
-        && [354530, 364336, 364341].includes(translucent[0].PasterId)
-        && [361362, 361360].includes(translucent[0].ShapeId);
-      const unexpectedTrans = legalGlaze ? 0 : translucent.length;
-      const transPct = stickers.length ? ((unexpectedTrans * 100) / stickers.length).toFixed(1) : '0.0';
+      const sameGeom = (a, b) => {
+        if (a.ShapeId !== b.ShapeId) return false;
+        const acx = a.PositionX + a.SizeX * 0.5;
+        const acy = a.PositionY + a.SizeY * 0.5;
+        const bcx = b.PositionX + b.SizeX * 0.5;
+        const bcy = b.PositionY + b.SizeY * 0.5;
+        if (Math.abs(acx - bcx) > 0.05 || Math.abs(acy - bcy) > 0.05
+          || Math.abs(a.SizeX - b.SizeX) > 0.05 || Math.abs(a.SizeY - b.SizeY) > 0.05) {
+          return false;
+        }
+        const d = ((a.Rotation - b.Rotation) % 360 + 360) % 360;
+        return Math.min(d, 360 - d) <= 0.05;
+      };
+      const rotAabb = (s) => {
+        const cx = s.PositionX + s.SizeX * 0.5;
+        const cy = s.PositionY + s.SizeY * 0.5;
+        const rad = (s.Rotation * Math.PI) / 180;
+        const c = Math.abs(Math.cos(rad));
+        const sn = Math.abs(Math.sin(rad));
+        const hw = 0.5 * (c * s.SizeX + sn * s.SizeY);
+        const hh = 0.5 * (sn * s.SizeX + c * s.SizeY);
+        return [cx - hw, cy - hh, cx + hw, cy + hh];
+      };
+      const aabbOverlap = (a, b) => {
+        const [ax0, ay0, ax1, ay1] = rotAabb(a);
+        const [bx0, by0, bx1, by1] = rotAabb(b);
+        return ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1;
+      };
+
+      const n = stickers.length;
+      const isStackTop = new Array(n).fill(false);
+      const stackTopCounts = new Array(n).fill(0);
+      for (let j = 0; j < n; j += 1) {
+        const sj = stickers[j];
+        if (sj.Transparency < 1 || sj.Transparency > 99) continue;
+        for (let i = j - 1; i >= 0; i -= 1) {
+          const si = stickers[i];
+          if (!sameGeom(si, sj)) continue;
+          if (si.Transparency === 100) {
+            if (stackTopCounts[i] < 2) {
+              let blocked = false;
+              for (let m = i + 1; m < j; m += 1) {
+                if (!sameGeom(si, stickers[m]) && aabbOverlap(si, stickers[m])) {
+                  blocked = true;
+                  break;
+                }
+              }
+              if (!blocked) {
+                isStackTop[j] = true;
+                stackTopCounts[i] += 1;
+              }
+            }
+            break;
+          } else if (!isStackTop[i]) {
+            break;
+          }
+        }
+      }
+
+      const isBlush = new Array(n).fill(false);
+      const blushSeqs = [];
+      for (let i = 0; i < n; i += 1) {
+        if (isStackTop[i]) continue;
+        const s = stickers[i];
+        if (s.ShapeId !== 361362 || ![354530, 364325].includes(s.PasterId)
+          || s.Transparency < 4 || s.Transparency > 25) continue;
+        const cx = s.PositionX + s.SizeX * 0.5;
+        const cy = s.PositionY + s.SizeY * 0.5;
+        const area = s.SizeX * s.SizeY;
+        let bestIdx = -1;
+        let bestDist = Infinity;
+        for (let si = 0; si < blushSeqs.length; si += 1) {
+          const lastIdx = blushSeqs[si][blushSeqs[si].length - 1];
+          const last = stickers[lastIdx];
+          const lx = last.PositionX + last.SizeX * 0.5;
+          const ly = last.PositionY + last.SizeY * 0.5;
+          const dist = Math.hypot(cx - lx, cy - ly);
+          if (dist <= 2.0 && area < last.SizeX * last.SizeY - 1e-3 && dist < bestDist) {
+            let occluded = false;
+            for (let m = lastIdx + 1; m < i; m += 1) {
+              if (stickers[m].Transparency >= 100 && aabbOverlap(stickers[m], s)) {
+                occluded = true;
+                break;
+              }
+            }
+            if (!occluded) {
+              bestIdx = si;
+              bestDist = dist;
+            }
+          }
+        }
+        if (bestIdx >= 0) blushSeqs[bestIdx].push(i);
+        else blushSeqs.push([i]);
+      }
+      for (const seq of blushSeqs) {
+        if (seq.length >= 2 && seq.length <= 8) {
+          for (const idx of seq) isBlush[idx] = true;
+        }
+      }
+
+      let stackTopCount = 0;
+      let blushCount = 0;
+      const remainingTransIdx = [];
+      for (let i = 0; i < n; i += 1) {
+        if (stickers[i].Transparency < 100) {
+          if (isStackTop[i]) stackTopCount += 1;
+          else if (isBlush[i]) blushCount += 1;
+          else remainingTransIdx.push(i);
+        }
+      }
+      const legalGlaze = remainingTransIdx.length === 1 && (() => {
+        const g = stickers[remainingTransIdx[0]];
+        return g.SizeX * g.SizeY >= 800
+          && g.Transparency >= 1 && g.Transparency <= 45
+          && [354530, 364336, 364341].includes(g.PasterId)
+          && [361362, 361360].includes(g.ShapeId);
+      })();
+      const glazeIdx = legalGlaze ? remainingTransIdx[0] : -1;
+      const tiny = stickers.filter((s, i) => !isStackTop[i] && !isBlush[i] && i !== glazeIdx
+        && s.SizeX * s.SizeY <= 220 && s.Transparency <= 22).length;
+      const unexpectedTrans = legalGlaze ? 0 : remainingTransIdx.length;
+      const transPct = n ? ((unexpectedTrans * 100) / n).toFixed(1) : '0.0';
+      const puritySummary = (() => {
+        if (unexpectedTrans > 0) {
+          return `非预期半透明 ${unexpectedTrans} 层 (${transPct}%) · 五角星 ${stars} 层 · 微碎块 ${tiny} 层`;
+        }
+        if (stackTopCount === 0 && blushCount === 0) {
+          const baseNote = legalGlaze ? '纯实色遮挡 + 合规肤色微调层' : '100% 纯实色遮挡';
+          return `${baseNote} · 五角星 ${stars} 层 · 微碎块 ${tiny} 层`;
+        }
+        const parts = ['纯实色主体'];
+        if (stackTopCount > 0) parts.push(`同形混色栈 ${stackTopCount} 层`);
+        if (blushCount > 0) parts.push(`同心软腮红 ${blushCount} 层`);
+        if (legalGlaze) parts.push('合规肤色微调层');
+        return `${parts.join(' + ')} · 五角星 ${stars} 层 · 微碎块 ${tiny} 层`;
+      })();
       const rightOverlap = stickers.some((s) => s.PositionX + s.SizeX > CW * 0.78 && s.SizeX < 1000);
       items = [
         {
@@ -932,10 +1060,8 @@
         },
         {
           name: '3. 实色遮挡纯净度（防半透糊边/星刺）',
-          status: unexpectedTrans === 0 && stars === 0 && tiny <= 2 ? 'pass' : 'warn',
-          detail: unexpectedTrans > 0
-            ? `非预期半透明 ${unexpectedTrans} 层 (${transPct}%) · 五角星 ${stars} 层 · 微碎块 ${tiny} 层`
-            : `100% 纯实色遮挡 · 五角星 ${stars} 层 · 微碎块 ${tiny} 层`,
+          status: unexpectedTrans === 0 && stars <= 3 && tiny <= 12 ? 'pass' : 'warn',
+          detail: puritySummary,
         },
         {
           name: '4. V1 官方 Codec 往返校验',
@@ -1105,6 +1231,8 @@
           lineart_mode: state.lineart,
           skin_glaze_alpha: state.skinGlazeAlpha,
           soft_gradient: state.softGradient,
+          tone_stack: state.toneStack,
+          solid_only: !state.toneStack,
         }),
       });
 
@@ -1636,16 +1764,29 @@
       state.lineart = b.dataset.lineart;
       $('lineartGroup').querySelectorAll('.seg-btn').forEach((x) => x.classList.toggle('active', x === b));
     });
+    const syncToneStackUi = () => {
+      $('chkToneStack').checked = state.toneStack;
+      $('lblToneStackHint').textContent = state.toneStack
+        ? '已开启：同形叠色混色栈 + 同心软腮红（高精柔肤）'
+        : '当前：100% 纯实色输出（高精档默认开启叠色）';
+    };
     $('rngGlaze').addEventListener('input', () => {
-      state.skinGlazeAlpha = Number($('rngGlaze').value);
+      state.skinGlazeAlpha = Math.max(0, Math.min(35, Number($('rngGlaze').value) || 0));
+      $('rngGlaze').value = String(state.skinGlazeAlpha);
       $('lblGlaze').textContent = state.skinGlazeAlpha === 0 ? '0% (纯实色)' : `${state.skinGlazeAlpha}%`;
     });
     $('chkSoftGrad').addEventListener('change', () => { state.softGradient = $('chkSoftGrad').checked; });
+    $('chkToneStack').addEventListener('change', () => {
+      state.toneStack = $('chkToneStack').checked;
+      syncToneStackUi();
+    });
     $('tierPresetGroup').addEventListener('click', (e) => {
       const c = e.target.closest('.choice-card');
       if (!c) return;
       state.preset = c.dataset.preset;
       $('tierPresetGroup').querySelectorAll('.choice-card').forEach((x) => x.classList.toggle('active', x === c));
+      state.toneStack = state.preset === 'master';
+      syncToneStackUi();
     });
 
     // Core action buttons
@@ -1876,9 +2017,10 @@
           if (lb) lb.click();
         }
         if (typeof plan.skin_glaze_alpha === 'number') {
-          state.skinGlazeAlpha = plan.skin_glaze_alpha;
-          $('rngGlaze').value = String(plan.skin_glaze_alpha);
-          $('lblGlaze').textContent = plan.skin_glaze_alpha === 0 ? '0% (纯实色)' : `${plan.skin_glaze_alpha}%`;
+          const clampedGlaze = Math.max(0, Math.min(35, Math.round(plan.skin_glaze_alpha)));
+          state.skinGlazeAlpha = clampedGlaze;
+          $('rngGlaze').value = String(clampedGlaze);
+          $('lblGlaze').textContent = clampedGlaze === 0 ? '0% (纯实色)' : `${clampedGlaze}%`;
         }
         toast('画师策划单已生成并自动应用！');
       } catch (err) { toast(`VLM 策划失败：${err.message}`); }

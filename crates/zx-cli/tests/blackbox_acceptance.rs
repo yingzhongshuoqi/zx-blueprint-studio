@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use zx_core::audit::audit_blueprint;
+use zx_core::audit::{audit_blueprint, AuditStatus};
 use zx_core::codec::{decode_v1_from_file, verify_v1};
 use zx_core::palette::{
     BlueprintProject, ColorSlot, SemanticGroup, Sticker, CANVAS_H, CANVAS_W, SHAPE_ELLIPSE,
@@ -11,8 +11,8 @@ use zx_core::palette::{
     SHAPE_TRIANGLE,
 };
 use zx_core::renderer::{
-    composite_on_color, compute_edge_f1, compute_mean_delta_e2000, compute_rmse_psnr,
-    compute_roi_rmse_psnr, compute_ssim, render_rgba,
+    composite_on_color, compute_edge_f1, compute_l1_mae, compute_l1_mae_masked,
+    compute_mean_delta_e2000, compute_rmse_psnr, compute_roi_rmse_psnr, compute_ssim, render_rgba,
 };
 
 const OFFICIAL_VERIFY_CODEC_JS: &str =
@@ -154,13 +154,15 @@ fn run_official_verify_codec(layers_json: &Path, out_info: &Path) -> Option<(Str
     Some((sha256_hex(&bytes), stdout))
 }
 
-fn run_preset_mode_case(
+fn run_preset_mode_case_with_flags(
     cli: &Path,
     input_png: &Path,
     case_dir: &Path,
     preset: &str,
     mode: &str,
     max_layers_cap: Option<&str>,
+    extra_args: &[&str],
+    expect_all_opaque_100: bool,
 ) {
     let out_info = case_dir.join("out.info");
     let mut cmd = Command::new(cli);
@@ -179,27 +181,70 @@ fn run_preset_mode_case(
     if let Some(cap) = max_layers_cap {
         cmd.arg("--max-layers").arg(cap);
     }
+    for arg in extra_args {
+        cmd.arg(arg);
+    }
 
     let res = cmd.output().expect("run zx-cli generate");
     let stdout = String::from_utf8_lossy(&res.stdout);
     let stderr = String::from_utf8_lossy(&res.stderr);
     assert!(
         res.status.success(),
-        "zx-cli generate failed for preset={preset} mode={mode}: stdout={stdout}\nstderr={stderr}"
+        "zx-cli generate failed for preset={preset} mode={mode} extra={extra_args:?}: stdout={stdout}\nstderr={stderr}"
     );
     assert!(out_info.is_file(), "missing .info output for {preset}/{mode}");
 
     let doc = decode_v1_from_file(&out_info).expect("decode generated .info");
     verify_v1(&doc, true).expect("verify_v1 failed");
-    assert!(!doc.paster_data.is_empty(), "empty stickers for {preset}/{mode}");
     assert!(
-        doc.paster_data.iter().all(|s| s.transparency == 100),
-        "expected all Transparency == 100 in default mode ({preset}/{mode})"
+        (1..=400).contains(&doc.paster_data.len()),
+        "invalid layer count {} for {preset}/{mode}",
+        doc.paster_data.len()
     );
+    if let Some(cap) = max_layers_cap.and_then(|s| s.parse::<usize>().ok()) {
+        assert!(
+            doc.paster_data.len() <= cap,
+            "layer count {} exceeded cap={cap} for {preset}/{mode}",
+            doc.paster_data.len()
+        );
+    }
+    assert!(
+        doc.paster_data.iter().all(|s| (1..=100).contains(&s.transparency)),
+        "invalid transparency range for {preset}/{mode}"
+    );
+    if expect_all_opaque_100 {
+        assert!(
+            doc.paster_data.iter().all(|s| s.transparency == 100),
+            "expected all Transparency == 100 for {preset}/{mode} extra={extra_args:?}"
+        );
+    }
+
+    let heart_count = doc
+        .paster_data
+        .iter()
+        .filter(|s| s.shape_id == SHAPE_HEART)
+        .count();
+    assert_eq!(heart_count, 0, "heart_count != 0 for {preset}/{mode}");
 
     let audit = audit_blueprint(&doc.paster_data, None);
     assert_eq!(audit.outside_count, 0, "outside_count != 0 for {preset}/{mode}");
     assert_eq!(audit.star_count, 0, "star_count != 0 for {preset}/{mode}");
+    assert!(
+        audit.ready_to_export,
+        "audit ready_to_export=false for {preset}/{mode}: {:?}",
+        audit.items
+    );
+    let purity = audit
+        .items
+        .iter()
+        .find(|i| i.key == "aesthetic_purity")
+        .expect("missing aesthetic_purity audit item");
+    assert_eq!(
+        purity.status,
+        AuditStatus::Pass,
+        "aesthetic_purity not Pass for {preset}/{mode} extra={extra_args:?}: {:?}",
+        purity
+    );
 
     let layers_json = case_dir.join("layers.json");
     let ref_info = case_dir.join("ref_verify.info");
@@ -208,9 +253,33 @@ fn run_preset_mode_case(
         let cli_sha = sha256_hex(&cli_bytes);
         assert_eq!(
             cli_sha, ref_sha,
-            "SHA256 mismatch vs verify_codec.cjs for {preset}/{mode}"
+            "SHA256 mismatch vs verify_codec.cjs for {preset}/{mode} extra={extra_args:?}"
         );
     }
+}
+
+fn run_preset_mode_case(
+    cli: &Path,
+    input_png: &Path,
+    case_dir: &Path,
+    preset: &str,
+    mode: &str,
+    max_layers_cap: Option<&str>,
+) {
+    let is_master_default = matches!(
+        preset.to_ascii_lowercase().as_str(),
+        "master" | "ultra"
+    );
+    run_preset_mode_case_with_flags(
+        cli,
+        input_png,
+        case_dir,
+        preset,
+        mode,
+        max_layers_cap,
+        &[],
+        !is_master_default,
+    );
 }
 
 #[test]
@@ -225,11 +294,12 @@ fn test_presets_and_modes_blackbox_acceptance() {
     let input_png = tmp.join("synthetic.png");
     build_synthetic_portrait(&input_png);
 
-    // 轻量合成测试图快速验证 lean / fast 与 smooth / carve + --cpu-only 回退
+    // 轻量合成测试图快速验证 lean / fast / balanced 与 smooth / carve + --cpu-only + --tone-stack / --solid-only
     let cli = zx_cli_bin();
     for (preset, mode, cpu_only) in [
         ("lean", "smooth", false),
         ("fast", "carve", false),
+        ("balanced", "smooth", false),
         ("lean", "smooth", true),
     ] {
         let tag = if cpu_only {
@@ -238,44 +308,42 @@ fn test_presets_and_modes_blackbox_acceptance() {
             format!("{preset}_{mode}")
         };
         let case_dir = tmp.join(&tag);
-        let out_info = case_dir.join("out.info");
-        let mut cmd = Command::new(&cli);
-        cmd.arg("generate")
-            .arg(&input_png)
-            .arg("--preset")
-            .arg(preset)
-            .arg("--mode")
-            .arg(mode)
-            .arg("--template")
-            .arg("transparent")
-            .arg("--max-layers")
-            .arg("24")
-            .arg("--out")
-            .arg(&out_info)
-            .arg("--out-dir")
-            .arg(&case_dir);
-        if cpu_only {
-            cmd.arg("--cpu-only");
-        }
-        let res = cmd.output().expect("run zx-cli generate");
-        assert!(
-            res.status.success(),
-            "zx-cli generate failed for {tag}: {}",
-            String::from_utf8_lossy(&res.stderr)
+        let extra: &[&str] = if cpu_only { &["--cpu-only"] } else { &[] };
+        run_preset_mode_case_with_flags(
+            &cli,
+            &input_png,
+            &case_dir,
+            preset,
+            mode,
+            Some("24"),
+            extra,
+            true,
         );
-        let doc = decode_v1_from_file(&out_info).expect("decode generated .info");
-        verify_v1(&doc, true).expect("verify_v1 failed");
-        assert!((1..=24).contains(&doc.paster_data.len()));
-        assert!(doc.paster_data.iter().all(|s| s.transparency == 100));
-        if let Some((ref_sha, _)) =
-            run_official_verify_codec(&case_dir.join("layers.json"), &case_dir.join("ref_verify.info"))
-        {
-            let cli_sha = sha256_hex(&fs::read(&out_info).expect("read out.info"));
-            assert_eq!(cli_sha, ref_sha, "SHA256 mismatch for {tag}");
-        }
     }
 
-    // 若存在 release 二进制，同时端到端验证 artisan / standard / master / ultra 参数解析与出图
+    // 验证 --tone-stack（balanced/artisan 下显式开启）与 --solid-only（master 下强制纯实色回退）
+    run_preset_mode_case_with_flags(
+        &cli,
+        &input_png,
+        &tmp.join("balanced_tone_stack"),
+        "balanced",
+        "smooth",
+        Some("24"),
+        &["--tone-stack", "--cpu-only"],
+        false,
+    );
+    run_preset_mode_case_with_flags(
+        &cli,
+        &input_png,
+        &tmp.join("master_solid_only_smoke"),
+        "master",
+        "smooth",
+        Some("24"),
+        &["--solid-only", "--cpu-only"],
+        true,
+    );
+
+    // 若存在 release 二进制，同时端到端验证 artisan / balanced / standard / master / ultra 与 --solid-only / --tone-stack
     let release_cli = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
@@ -285,16 +353,37 @@ fn test_presets_and_modes_blackbox_acceptance() {
     if release_cli.is_file() {
         for (preset, mode) in [
             ("artisan", "smooth"),
+            ("balanced", "smooth"),
             ("standard", "carve"),
             ("master", "smooth"),
             ("ultra", "carve"),
         ] {
-            let case_dir = tmp.join(format!("{preset}_{mode}"));
+            let case_dir = tmp.join(format!("rel_{preset}_{mode}"));
             run_preset_mode_case(&release_cli, &input_png, &case_dir, preset, mode, Some("24"));
         }
+        run_preset_mode_case_with_flags(
+            &release_cli,
+            &input_png,
+            &tmp.join("rel_master_solid_only"),
+            "master",
+            "smooth",
+            Some("24"),
+            &["--solid-only"],
+            true,
+        );
+        run_preset_mode_case_with_flags(
+            &release_cli,
+            &input_png,
+            &tmp.join("rel_balanced_tone_stack"),
+            "balanced",
+            "smooth",
+            Some("24"),
+            &["--tone-stack"],
+            false,
+        );
     }
 
-    // 校验指标计算函数可正常作用于实际输出目录产物
+    // 校验指标计算函数可正常作用于实际输出目录产物（含 L1 MAE）
     let smoke_dir = tmp.join("lean_smooth");
     let orig = image::open(smoke_dir.join("target_orig.png"))
         .expect("open target_orig.png")
@@ -302,11 +391,15 @@ fn test_presets_and_modes_blackbox_acceptance() {
     let pred = image::open(smoke_dir.join("preview_white.png"))
         .expect("open preview_white.png")
         .to_rgb8();
+    let orig_rgba = image::DynamicImage::ImageRgb8(orig.clone()).to_rgba8();
+    let pred_rgba = image::DynamicImage::ImageRgb8(pred.clone()).to_rgba8();
     let (rmse, psnr) = compute_rmse_psnr(&orig, &pred);
+    let l1_mae = compute_l1_mae(&orig_rgba, &pred_rgba);
     let ssim = compute_ssim(&orig, &pred, None);
     let edge_f1 = compute_edge_f1(&orig, &pred, 2, None);
     let de2000 = compute_mean_delta_e2000(&orig, &pred, None);
     assert!(rmse.is_finite() && psnr.is_finite());
+    assert!(l1_mae.is_finite() && (0.0..=255.0).contains(&l1_mae));
     assert!((0.0..=1.0).contains(&ssim));
     assert!((0.0..=1.0).contains(&edge_f1));
     assert!(de2000.is_finite() && de2000 >= 0.0);
@@ -476,6 +569,7 @@ fn find_info_file(case_dir: &Path) -> Option<PathBuf> {
 struct MetricBundle {
     rmse: f64,
     psnr: f64,
+    l1_mae: f64,
     ssim: f64,
     edge_f1_2px: f64,
     mean_delta_e2000: f64,
@@ -488,6 +582,10 @@ struct CaseEvalReport {
     opaque_100_count: usize,
     opaque_100_pct: f64,
     outside_count: usize,
+    star_count: usize,
+    heart_count: usize,
+    audit_ready_to_export: bool,
+    aesthetic_purity_pass: bool,
     unique_colors: usize,
     shapes: BTreeMap<String, usize>,
     ellipse_pct: f64,
@@ -740,6 +838,13 @@ fn evaluate_case_dir(case_dir: &Path) -> CaseEvalReport {
         0.0
     };
     let audit = audit_blueprint(&stickers, None);
+    let heart_count = stickers.iter().filter(|s| s.shape_id == SHAPE_HEART).count();
+    let aesthetic_purity_pass = audit
+        .items
+        .iter()
+        .find(|i| i.key == "aesthetic_purity")
+        .map(|i| i.status == AuditStatus::Pass)
+        .unwrap_or(false);
 
     let mut shapes: BTreeMap<String, usize> = BTreeMap::new();
     let mut colors: HashSet<i32> = HashSet::new();
@@ -805,9 +910,15 @@ fn evaluate_case_dir(case_dir: &Path) -> CaseEvalReport {
         .as_ref()
         .and_then(|v| v.get("accel_backend").and_then(|x| x.as_str()).map(|s| s.to_string()));
 
+    let orig_white_rgba = image::DynamicImage::ImageRgb8(orig.clone()).to_rgba8();
+    let pred_white_rgba = image::DynamicImage::ImageRgb8(pred.clone()).to_rgba8();
+    let draft_white_rgba = image::DynamicImage::ImageRgb8(draft_white.clone()).to_rgba8();
+    let fg_mask_u8: Vec<u8> = fg_mask.iter().map(|&m| if m > 0 { 255 } else { 0 }).collect();
+
     let full_vs_draft = MetricBundle {
         rmse: full_rmse_d,
         psnr: full_psnr_d,
+        l1_mae: compute_l1_mae(&draft_white_rgba, &pred_white_rgba),
         ssim: compute_ssim(&draft_white, &pred, None),
         edge_f1_2px: compute_edge_f1(&draft_white, &pred, 2, None),
         mean_delta_e2000: compute_mean_delta_e2000(&draft_white, &pred, None),
@@ -815,11 +926,11 @@ fn evaluate_case_dir(case_dir: &Path) -> CaseEvalReport {
     let fg_vs_draft = MetricBundle {
         rmse: fg_rmse_d,
         psnr: fg_psnr_d,
+        l1_mae: compute_l1_mae_masked(&draft_white_rgba, &pred_white_rgba, &fg_mask_u8),
         ssim: compute_ssim(&draft_white, &pred, Some(fg_roi)),
         edge_f1_2px: compute_edge_f1(&draft_white, &pred, 2, Some(fg_roi)),
         mean_delta_e2000: compute_mean_delta_e2000(&draft_white, &pred, Some(&fg_mask)),
     };
-    let fg_mask_u8: Vec<u8> = fg_mask.iter().map(|&m| if m > 0 { 255 } else { 0 }).collect();
     let roi_mask_vec: Option<Vec<u8>> = project.as_ref().map(|proj| {
         let mut rm = vec![0u8; (CANVAS_W * CANVAS_H) as usize];
         for (idx, s) in stickers.iter().enumerate() {
@@ -866,6 +977,10 @@ fn evaluate_case_dir(case_dir: &Path) -> CaseEvalReport {
         opaque_100_count,
         opaque_100_pct,
         outside_count: audit.outside_count,
+        star_count: audit.star_count,
+        heart_count,
+        audit_ready_to_export: audit.ready_to_export,
+        aesthetic_purity_pass,
         unique_colors: colors.len(),
         ellipse_pct: pct_of("ellipse"),
         triangle_pct: pct_of("triangle"),
@@ -881,6 +996,7 @@ fn evaluate_case_dir(case_dir: &Path) -> CaseEvalReport {
         full_vs_orig: MetricBundle {
             rmse: full_rmse_o,
             psnr: full_psnr_o,
+            l1_mae: compute_l1_mae(&orig_white_rgba, &pred_white_rgba),
             ssim: compute_ssim(&orig, &pred, None),
             edge_f1_2px: compute_edge_f1(&orig, &pred, 2, None),
             mean_delta_e2000: compute_mean_delta_e2000(&orig, &pred, None),
@@ -888,6 +1004,7 @@ fn evaluate_case_dir(case_dir: &Path) -> CaseEvalReport {
         fg_vs_orig: MetricBundle {
             rmse: fg_rmse_o,
             psnr: fg_psnr_o,
+            l1_mae: compute_l1_mae_masked(&orig_white_rgba, &pred_white_rgba, &fg_mask_u8),
             ssim: compute_ssim(&orig, &pred, Some(fg_roi)),
             edge_f1_2px: compute_edge_f1(&orig, &pred, 2, Some(fg_roi)),
             mean_delta_e2000: compute_mean_delta_e2000(&orig, &pred, Some(&fg_mask)),
@@ -1159,24 +1276,43 @@ fn eval_11_targets_full_suite() {
         let rep = evaluate_case_dir(&case_dir);
         assert!((1..=400).contains(&rep.layers), "invalid layer count {} for {}", rep.layers, c.name);
         assert_eq!(rep.outside_count, 0, "outside_count != 0 for {}", c.name);
-        assert_eq!(rep.opaque_100_count, rep.layers, "Transparency != 100 in {}", c.name);
+        assert_eq!(rep.star_count, 0, "star_count != 0 for {}", c.name);
+        assert_eq!(rep.heart_count, 0, "heart_count != 0 for {}", c.name);
+        assert!(
+            rep.audit_ready_to_export && rep.aesthetic_purity_pass,
+            "audit or aesthetic_purity failed for {} (ready={}, purity_pass={})",
+            c.name,
+            rep.audit_ready_to_export,
+            rep.aesthetic_purity_pass
+        );
+        if c.preset != "master" {
+            assert_eq!(rep.opaque_100_count, rep.layers, "Transparency != 100 in {}", c.name);
+        }
         if let Some(matched) = rep.sha256_match {
             assert!(matched, "SHA256 mismatch vs verify_codec.cjs for {}", c.name);
         }
+        let model_line = stdout
+            .lines()
+            .find(|l| l.contains("模型目录:") || l.contains("Stage1 色稿完成:"))
+            .unwrap_or("");
 
         println!(
-            "[11-SUITE] {} | {:.2}s | L={} | Out={} | ShaMatch={:?} | FG->Orig PSNR={:.2} SSIM={:.4} EdgeF1={:.4} dE2000={:.2} | Full->Orig PSNR={:.2} SSIM={:.4}",
+            "[11-SUITE] {} | {:.2}s | L={} (T100={:.1}%) | Out={} | ShaMatch={:?} | FG->Orig PSNR={:.2} SSIM={:.4} L1={:.2} EdgeF1={:.4} dE2000={:.2} | Full->Orig PSNR={:.2} SSIM={:.4} L1={:.2} | {}",
             rep.case_name,
             elapsed_secs,
             rep.layers,
+            rep.opaque_100_pct,
             rep.outside_count,
             rep.sha256_match,
             rep.fg_vs_orig.psnr,
             rep.fg_vs_orig.ssim,
+            rep.fg_vs_orig.l1_mae,
             rep.fg_vs_orig.edge_f1_2px,
             rep.fg_vs_orig.mean_delta_e2000,
             rep.full_vs_orig.psnr,
             rep.full_vs_orig.ssim,
+            rep.full_vs_orig.l1_mae,
+            model_line,
         );
         reports.push(rep);
     }

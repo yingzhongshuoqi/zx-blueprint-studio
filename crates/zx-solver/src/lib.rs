@@ -896,6 +896,7 @@ mod tests {
                 max_layers: cap,
                 seed: 77,
                 allow_polish: cap >= 8,
+                ..Default::default()
             };
             let out = solve_smooth_engine(&gojo_syn, None, &cfg, None);
             assert!(
@@ -1013,6 +1014,7 @@ mod tests {
             max_layers: 36,
             seed: 99,
             allow_polish: true,
+            ..Default::default()
         };
         let out_t = solve_smooth_engine(&trans_syn, None, &cfg_trans, None);
         assert_eq!(out_t.verified_eye_count, 2, "open eyes must verify cleanly");
@@ -1103,5 +1105,239 @@ mod tests {
             "clutter portrait under 156 budget must preserve eye highlights (hi={:?})",
             out_c.highlight_indices
         );
+    }
+
+    #[test]
+    fn test_master_tone_stack_and_solid_only_and_face_gating() {
+        use zx_core::audit::{audit_blueprint, AuditStatus};
+        use zx_core::palette::{SHAPE_HEART, SHAPE_STAR};
+        use zx_core::renderer::render_rgba;
+        use zx_vision::BgMode;
+
+        // 构造 640×480 浅桃白肌角色（RGB(238,224,220) = 17 象牙白(100) + 0 樱粉(32) 混色目标）+ 睁眼 + 微笑唇弧
+        let mut img = RgbaImage::from_pixel(640, 480, Rgba([24, 52, 92, 255]));
+        // 头发
+        for y in 40..440 {
+            for x in 140..500 {
+                img.put_pixel(x, y, Rgba([212, 238, 234, 255]));
+            }
+        }
+        // 浅桃白肌脸部
+        for y in 110..350 {
+            for x in 210..430 {
+                img.put_pixel(x, y, Rgba([238, 224, 220, 255]));
+            }
+        }
+        // 双眼（眼白 + 蓝虹膜 + 黑瞳孔 + 高光）
+        for &ecx in &[270i32, 370i32] {
+            let ecy = 200i32;
+            for y in (ecy - 16)..=(ecy + 16) {
+                for x in (ecx - 26)..=(ecx + 26) {
+                    if ((x - ecx) as f64 / 24.0).powi(2) + ((y - ecy) as f64 / 14.0).powi(2) <= 1.0 {
+                        img.put_pixel(x as u32, y as u32, Rgba([248, 250, 250, 255]));
+                    }
+                    let d = ((x - ecx) as f64).hypot((y - ecy) as f64);
+                    if d <= 11.0 {
+                        img.put_pixel(x as u32, y as u32, Rgba([30, 88, 175, 255]));
+                    }
+                    if d <= 5.0 {
+                        img.put_pixel(x as u32, y as u32, Rgba([22, 26, 30, 255]));
+                    }
+                    if ((x - (ecx - 3)) as f64).hypot((y - (ecy - 3)) as f64) <= 2.5 {
+                        img.put_pixel(x as u32, y as u32, Rgba([255, 255, 255, 255]));
+                    }
+                }
+            }
+        }
+        // 微笑唇弧
+        for x in 295i32..=345i32 {
+            let dx = (x - 320) as f64 / 25.0;
+            let y_m = (284.0 + 4.0 * (1.0 - dx * dx)).round() as u32;
+            for dy in 0..3 {
+                img.put_pixel(x as u32, y_m + dy, Rgba([32, 28, 30, 255]));
+            }
+        }
+
+        let engine = ArtisanEngine::new(true);
+        let mut dopts = DraftOptions::default();
+        dopts.compose.bg_mode = BgMode::Keep;
+        let draft = engine.compile_cel_draft(&img, &dopts).unwrap();
+
+        // 1. Master 默认开启 tone_stack（SameShapeColorStack），无 solid_only 时允许合法混色栈且通过 audit_blueprint
+        let mut opts_master = SolveOptions {
+            preset: QualityPreset::Master,
+            cpu_only: true,
+            max_layers: 140,
+            sdf_rounds_override: Some(1),
+            ..Default::default()
+        };
+        assert!(opts_master.effective_tone_stack());
+        let proj_ts = engine.generate_blueprint(&draft, &opts_master, |_| {}).unwrap();
+        assert!(proj_ts.stickers.iter().all(|s| s.shape_id != SHAPE_STAR && s.shape_id != SHAPE_HEART));
+        assert!(
+            proj_ts.layer_meta.iter().any(|m| m.role == "tone_stack"),
+            "Master default tone_stack should upgrade matching large blocks via fit_tones"
+        );
+        let rend = render_rgba(&proj_ts.stickers, None, 1);
+        let report = audit_blueprint(&proj_ts.stickers, Some(&rend));
+        assert!(report.ready_to_export);
+        let purity = report.items.iter().find(|i| i.key == "aesthetic_purity").unwrap();
+        assert_eq!(purity.status, AuditStatus::Pass, "tone_stack must pass aesthetic_purity audit: {}", purity.summary);
+        verify_v1(&BlueprintDoc::from_stickers(proj_ts.stickers), true).unwrap();
+
+        // 2. Master + solid_only = true 必须严格保持 100% 纯实色
+        opts_master.solid_only = true;
+        assert!(!opts_master.effective_tone_stack());
+        let proj_solid = engine.generate_blueprint(&draft, &opts_master, |_| {}).unwrap();
+        assert!(proj_solid.stickers.iter().all(|s| s.transparency == 100));
+        assert!(proj_solid.stickers.iter().all(|s| s.shape_id != SHAPE_STAR && s.shape_id != SHAPE_HEART));
+        verify_v1(&BlueprintDoc::from_stickers(proj_solid.stickers), true).unwrap();
+    }
+
+    #[test]
+    fn test_p0_p1_transparent_no_early_stop_no_face_rect_and_face_base() {
+        use zx_core::palette::{ColorSlot, SemanticGroup, SHAPE_RECT};
+        use zx_core::TemplateKind;
+        use zx_vision::{BgMode, SolverMode};
+
+        // 构造纯白底（透明抠图背景）+ 白色/淡蓝发冠 + 浅桃肌脸部（含下颌/颈侧阴影）+ 睁大眼 + 微笑唇
+        let mut img = RgbaImage::from_pixel(640, 480, Rgba([255, 255, 255, 255]));
+        // 发轮廓（不规则凹凸边缘，容易在 transparent 模式触碰 1.5% 边界溢流）
+        for y in 40..440 {
+            for x in 140..500 {
+                let dx = (x as f64 - 320.0) / 170.0;
+                let dy = (y as f64 - 240.0) / 195.0;
+                let wave = 0.08 * ((y as f64) * 0.08).sin();
+                if dx * dx + dy * dy <= 0.92 + wave {
+                    img.put_pixel(x, y, Rgba([230, 236, 242, 255]));
+                }
+            }
+        }
+        // 外圈发影细轮廓（辅助抠图连通闭环与细节）
+        for y in 120..360 {
+            for x in 180..460 {
+                let dx = (x as f64 - 320.0) / 120.0;
+                let dy = (y as f64 - 240.0) / 115.0;
+                if dx * dx + dy * dy <= 1.0 && (x + y) % 13 == 0 {
+                    img.put_pixel(x, y, Rgba([130, 148, 172, 255]));
+                }
+            }
+        }
+        // 浅桃白肌脸盘 + 下颌微暗阴影
+        for y in 135..345 {
+            for x in 225..415 {
+                let dx = (x as f64 - 320.0) / 92.0;
+                let dy = (y as f64 - 240.0) / 102.0;
+                if dx * dx + dy * dy <= 1.0 {
+                    let col = if y >= 312 {
+                        Rgba([220, 198, 192, 255])
+                    } else {
+                        Rgba([244, 224, 218, 255])
+                    };
+                    img.put_pixel(x, y, col);
+                }
+            }
+        }
+        // 双眼（睁开）+ 微笑小唇
+        for &ecx in &[276i32, 364i32] {
+            let ecy = 218i32;
+            for y in (ecy - 14)..=(ecy + 14) {
+                for x in (ecx - 22)..=(ecx + 22) {
+                    if ((x - ecx) as f64 / 20.0).powi(2) + ((y - ecy) as f64 / 12.0).powi(2) <= 1.0 {
+                        img.put_pixel(x as u32, y as u32, Rgba([248, 250, 252, 255]));
+                    }
+                    let d = ((x - ecx) as f64).hypot((y - ecy) as f64);
+                    if d <= 9.5 {
+                        img.put_pixel(x as u32, y as u32, Rgba([30, 92, 178, 255]));
+                    }
+                    if d <= 4.5 {
+                        img.put_pixel(x as u32, y as u32, Rgba([22, 24, 28, 255]));
+                    }
+                    if ((x - (ecx - 3)) as f64).hypot((y - (ecy - 3)) as f64) <= 2.2 {
+                        img.put_pixel(x as u32, y as u32, Rgba([255, 255, 255, 255]));
+                    }
+                }
+            }
+        }
+        for x in 302i32..=338i32 {
+            let dx = (x - 320) as f64 / 18.0;
+            let y_m = (288.0 + 3.5 * (1.0 - dx * dx)).round() as u32;
+            for dy in 0..3 {
+                img.put_pixel(x as u32, y_m + dy, Rgba([206, 98, 108, 255]));
+            }
+        }
+
+        let engine = ArtisanEngine::new(true);
+        let mut dopts = DraftOptions::default();
+        dopts.compose.bg_mode = BgMode::Transparent;
+        let draft = engine.compile_cel_draft(&img, &dopts).unwrap();
+        assert!(draft.face.is_some(), "synthetic face must be detected");
+        let fbox = draft.face.as_ref().unwrap().face_box;
+
+        // 1. P0 验证：Transparent + Lean (top_k=2) 绝不在 9 层早停，且面部严禁 SHAPE_RECT
+        let out_lean = solve_smooth_engine(
+            &draft.canvas_rgba,
+            Some(&draft),
+            &SmoothEngineConfig {
+                solver_mode: SolverMode::SmoothVector,
+                preset: QualityPreset::Lean,
+                bg_mode: BgMode::Transparent,
+                max_layers: 120,
+                seed: 20250401,
+                allow_polish: true,
+            },
+            None,
+        );
+        assert!(
+            out_lean.stickers.len() >= 36,
+            "Transparent Lean mode should not early-stop at ~9 layers (got {})",
+            out_lean.stickers.len()
+        );
+        for (idx, s) in out_lean.stickers.iter().enumerate() {
+            if s.shape_id == SHAPE_RECT && s.size_x * s.size_y < 0.45 * 1280.0 * 960.0 {
+                let (cx, cy) = s.center();
+                let rad = (s.rotation as f64).to_radians();
+                let hx = 0.5 * (rad.cos().abs() * s.size_x + rad.sin().abs() * s.size_y);
+                let hy = 0.5 * (rad.sin().abs() * s.size_x + rad.cos().abs() * s.size_y);
+                let hits_face = cx + hx > fbox[0] as f64
+                    && cx - hx < fbox[2] as f64
+                    && cy + hy > fbox[1] as f64
+                    && cy - hy < fbox[3] as f64;
+                assert!(
+                    !hits_face,
+                    "layer {idx} SHAPE_RECT overlaps face_box {:?}: center=({cx},{cy}), size=({},{})",
+                    fbox, s.size_x, s.size_y
+                );
+            }
+        }
+
+        // 2. P1 验证：Master 下白发浅桃肌有独立 FaceBase，且 Skin/FaceBase 上禁止 18 烟灰 (364342) / 5 灰绿 (364329) 混色
+        let opts_m = SolveOptions {
+            preset: QualityPreset::Master,
+            template_kind: TemplateKind::Transparent,
+            cpu_only: true,
+            max_layers: 130,
+            sdf_rounds_override: Some(1),
+            ..Default::default()
+        };
+        let proj_m = engine.generate_blueprint(&draft, &opts_m, |_| {}).unwrap();
+        assert!(
+            proj_m.layer_meta.iter().any(|m| {
+                m.group == SemanticGroup::FaceBase || m.color_slot == ColorSlot::Skin
+            }),
+            "white-hair peach-skin character should emit independent FaceBase/Skin layer"
+        );
+        for (i, (st, meta)) in proj_m.stickers.iter().zip(&proj_m.layer_meta).enumerate() {
+            if meta.role == "tone_stack"
+                && (matches!(meta.group, SemanticGroup::FaceBase | SemanticGroup::FaceShadow)
+                    || matches!(meta.color_slot, ColorSlot::Skin | ColorSlot::SkinShadow))
+            {
+                assert!(
+                    st.paster_id != 364342 && st.paster_id != 364329,
+                    "layer {i} ({}) must NOT use 18 烟灰 (364342) or 5 灰绿 (364329) on skin/face",
+                    meta.name
+                );
+            }
+        }
     }
 }

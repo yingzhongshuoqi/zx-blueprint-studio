@@ -152,19 +152,31 @@ pub fn purify_stickers(stickers: &[Sticker], opts: &PurifyOptions) -> (Vec<Stick
         }
     }
 
-    // 2. 精确可见性遮挡剔除与微小低透明杂色清理
+    // 2. 精确可见性遮挡剔除与微小低透明杂色清理（豁免合法同形混色栈与同心软腮红）
     let vis_px = compute_visible_pixels(&work);
+    let cls = crate::audit::classify_translucent_structures(&work);
+    let mut stack_base_has_visible_top = vec![false; work.len()];
+    for (i, &is_top) in cls.is_stack_top.iter().enumerate() {
+        if is_top && vis_px[i] > 0 {
+            if let Some(base_idx) = cls.stack_base_of[i] {
+                stack_base_has_visible_top[base_idx] = true;
+            }
+        }
+    }
+
     let mut kept = Vec::with_capacity(work.len());
     let mut removed_occluded_layers = 0usize;
     let mut removed_clutter_layers = 0usize;
 
     for (i, s) in work.into_iter().enumerate() {
         let vp = vis_px[i];
-        if opts.cull_occluded && vp == 0 {
+        let keep_stack_base = cls.is_stack_base[i] && stack_base_has_visible_top[i];
+        if opts.cull_occluded && vp == 0 && !keep_stack_base {
             removed_occluded_layers += 1;
             continue;
         }
-        if opts.remove_tiny_clutter {
+        let protected_translucent = cls.is_stack_top[i] || cls.is_blush[i] || keep_stack_base;
+        if opts.remove_tiny_clutter && !protected_translucent {
             let tiny_faint = s.area() <= opts.min_clutter_area && s.transparency <= opts.max_clutter_alpha;
             let micro_visible = vp < opts.min_visible_pixels && s.transparency < 50;
             if tiny_faint || micro_visible {
@@ -253,5 +265,33 @@ mod tests {
         assert_eq!(rep.removed_clutter_layers, 1);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].paster_id, 364335);
+    }
+
+    #[test]
+    fn test_purify_preserves_same_shape_stack_and_blush_but_removes_clutter() {
+        let stickers = vec![
+            // 背景
+            Sticker::new_centered(SHAPE_RECT, 364341, 640.0, 480.0, 1280.0, 960.0, 0, 100),
+            // 3 层小尺寸同形混色栈（12x12, 含 tr=21/22 <= 24 且 area=144 <= 260），必须完整保留
+            Sticker::new_centered(SHAPE_ELLIPSE, 364341, 400.0, 300.0, 12.0, 12.0, 0, 100),
+            Sticker::new_centered(SHAPE_ELLIPSE, 364336, 400.0, 300.0, 12.0, 12.0, 0, 21),
+            Sticker::new_centered(SHAPE_ELLIPSE, 354530, 400.0, 300.0, 12.0, 12.0, 0, 22),
+            // 2 层极高不透明度同形栈 (100 + 99)，底层即便在网格上被顶层遮至 vp==0 也应保留
+            Sticker::new_centered(SHAPE_ELLIPSE, 364335, 500.0, 350.0, 100.0, 100.0, 0, 100),
+            Sticker::new_centered(SHAPE_ELLIPSE, 364341, 500.0, 350.0, 100.0, 100.0, 0, 99),
+            // 3 层同心缩圈软腮红（含内圈 14x14 tr=9），必须保留
+            Sticker::new_centered(SHAPE_ELLIPSE, 354530, 620.0, 480.0, 40.0, 36.0, 0, 12),
+            Sticker::new_centered(SHAPE_ELLIPSE, 354530, 620.2, 480.1, 24.0, 22.0, 0, 10),
+            Sticker::new_centered(SHAPE_ELLIPSE, 364325, 620.3, 480.0, 14.0, 14.0, 0, 9),
+            // 孤立无配对的低透明噪点（12x12 tr=10），必须被清理
+            Sticker::new_centered(SHAPE_ELLIPSE, 364330, 820.0, 260.0, 12.0, 12.0, 0, 10),
+        ];
+
+        let opts = PurifyOptions::default();
+        let (kept, rep) = purify_stickers(&stickers, &opts);
+        assert_eq!(rep.removed_occluded_layers, 0);
+        assert_eq!(rep.removed_clutter_layers, 1);
+        assert_eq!(kept.len(), 9);
+        assert!(kept.iter().all(|s| !(s.paster_id == 364330 && s.transparency == 10)));
     }
 }

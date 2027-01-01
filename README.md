@@ -1,7 +1,16 @@
-# 《诛仙绘境》ZX Blueprint Studio (v1.0.0)
+# 《诛仙绘境》ZX Blueprint Studio (v1.1.0)
 
 面向《诛仙世界》个人主页 V1 `.info` 贴纸蓝图的**独立原生 Rust 桌面创作工坊**。  
 彻底抛弃传统像素贪心堆叠思路，完整实现**客单画师赛璐璐转译 + 语义分层遮挡免抠 + 跨显卡解析 SDF 联合贴边 + 60fps 矢量交互编辑**，零 Python / 零 Node 依赖，双击即用。
+
+---
+
+## v1.1.0 核心升级亮点
+
+- **`smooth_engine` 实心遮挡与轮廓平滑引擎全面升级**：落地 `Outline-Under-Fill` 底框先行、`arc_paired_carve` 连续切向月牙反切（突破 `MIN_SIZE >= 10` 限制雕出 2~3px 弯弧睫毛与微笑唇弧）、`10px` 平行四边形斜笔触及 `tidy_contours` 曲率平滑精修，全链路禁用五角星与嘴部心形畸变。
+- **高精面部精雕与同形混色栈 (`SameShapeColorStack`)**：`Master` 档默认启用 `1280×960` 原生面部 ROI 精雕通道、2~3 层同形叠色柔肤混色栈与同心缩圈软腮红（CLI/UI 均支持 `--tone-stack` 按需启用或 `--solid-only` 强制 100% 纯实色输出）；同步优化白肌/白发解耦与防面部灰绿脏块策略。
+- **DirectML ONNX 模型目录自动寻址**：支持 `ZX_MODELS_DIR` 环境变量、便携包同级 `models/` 及开发态上级目录 `models/` 自动探测加载 `isnet_anime.onnx` / `hrnet_anime_face.onnx`，无模型时无缝回退纯 Rust 双重眼嘴校验。
+- **`wgpu` GPU/CPU 亚像素 SDF 对齐与体检提纯升级**：新增亚像素边界带宽平滑正则（GPU/CPU 梯度相对误差 `< 1e-4`），`audit` 5 项体检与 `purify` 提纯器精准识别并保护合法同形混色栈与同心软腮红。
 
 ---
 
@@ -64,7 +73,7 @@ cargo run --release -p zx-desktop
 cargo run --release -p zx-desktop -- --headless --port 18888
 
 # 4. 打包 Windows 绿色便携版 (.zip)
-./scripts/package_portable.ps1 -Version 1.0.0
+./scripts/package_portable.ps1 -Version 1.1.0
 ```
 
 ---
@@ -80,6 +89,9 @@ zx-cli prompts
 
 # 生成光滑矢量贴纸蓝图（默认 smooth 模式，支持 --die-cut none|white|double 与 --outline-width）
 zx-cli generate "立绘.png" --mode smooth --die-cut double --outline-width 3.5 --preset artisan --template transparent --out "成品.info"
+
+# 高精档默认开启同形叠色混色栈与同心软腮红（也可加 --solid-only 强制 100% 纯实色，或在 artisan 档加 --tone-stack 手动启用）
+zx-cli generate "立绘.png" --mode smooth --preset master --template transparent --out "高精成品.info"
 
 # 复杂折纸/厚涂图可切换精细几何雕刻模式
 zx-cli generate "折纸立绘.jpg" --mode carve --preset artisan --template transparent --out "精雕成品.info"

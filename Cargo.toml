@@ -10,11 +10,11 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 license = "MIT"
 authors = ["ZX Blueprint Studio Contributors"]
-repository = "https://github.com/zx-blueprint-studio/zx-blueprint-studio"
+repository = "https://github.com/yingzhongshuoqi/zx-blueprint-studio"
 description = "《诛仙绘境》ZX Blueprint Studio — 诛仙世界个人主页贴纸蓝图智能设计工坊"
 
 [workspace.dependencies]

@@ -2,7 +2,7 @@ use image::{Rgba, RgbaImage};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use zx_core::audit::{audit_blueprint, evaluate_human_craft_metrics};
+use zx_core::audit::{audit_blueprint, evaluate_human_craft_metrics, AuditStatus};
 use zx_core::codec::{decode_v1_from_file, encode_v1_to_file, verify_v1, BlueprintDoc};
 use zx_core::palette::{
     delta_e2000, find_nearest_palette_idx_lab, paster_id_to_index, shape_id_to_index,
@@ -10,7 +10,9 @@ use zx_core::palette::{
     PALETTE_RGB, SHAPE_ELLIPSE, SHAPE_HEART, SHAPE_RECT, SHAPE_STAR,
 };
 use zx_core::purifier::apply_color_slot_remap;
-use zx_core::renderer::{composite_on_color, compute_rmse_psnr, render_rgba};
+use zx_core::renderer::{
+    composite_on_color, compute_l1_mae, compute_l1_mae_masked, compute_rmse_psnr, render_rgba,
+};
 use zx_core::templates::TemplateKind;
 use zx_solver::{
     enforce_paired_carve_joint_bounds, seed_curved_lineart_arcs, seed_feature_rois,
@@ -1077,12 +1079,30 @@ fn probe_smooth_engine_master_template_diecut_recolor_roundtrip() {
     assert!(tpl_fg_cnt >= 1, "Polaroid template_frame missing");
     assert!(die_cut_cnt >= 1, "DoubleAccentWhite die_cut layers missing");
 
-    // 验证所有贴纸经 clip_box 裁剪后依然满足官方尺寸与画布边界硬约束
+    // 验证所有贴纸经 clip_box 裁剪后依然满足官方尺寸、画布边界与美学纯度硬约束（Master 默认允许合法 tone_stack）
     for s in &project.stickers {
         assert!(!s.is_outside(), "clipped sticker outside: {s:?}");
         assert!(s.size_x >= MIN_SIZE && s.size_y >= MIN_SIZE, "clipped sticker < MIN_SIZE: {s:?}");
-        assert_eq!(s.transparency, 100);
+        assert!((1..=100).contains(&s.transparency), "invalid transparency: {}", s.transparency);
+        assert!(
+            s.shape_id != SHAPE_STAR && s.shape_id != SHAPE_HEART,
+            "banned star/heart shape in Master template roundtrip: {}",
+            s.shape_id
+        );
     }
+    let audit_tpl = audit_blueprint(&project.stickers, None);
+    assert!(audit_tpl.ready_to_export, "audit failed: {:?}", audit_tpl.items);
+    let purity_tpl = audit_tpl
+        .items
+        .iter()
+        .find(|i| i.key == "aesthetic_purity")
+        .unwrap();
+    assert_eq!(
+        purity_tpl.status,
+        AuditStatus::Pass,
+        "aesthetic_purity must Pass in Master template roundtrip: {:?}",
+        purity_tpl
+    );
 
     // 选出一个非锁定前景语义色槽执行 0 秒全局换色往返（确认锁定模板/描边层不被误改）
     let target_slot = project
@@ -1622,7 +1642,122 @@ fn probe_smooth_engine_skin_glaze_ordering_and_anti_364329_silver_pot() {
             lower_pot_364329,
             star_heart_w
         );
-        assert_eq!(star_heart_w, 0, "whale emitted star/heart");
+    assert_eq!(star_heart_w, 0, "whale emitted star/heart");
         assert_eq!(lower_pot_364329, 0, "whale silver pot still emitted 364329 sage green");
     }
+}
+
+/// 11. `ZX_MODELS_DIR` 无模型回退、仓库 `models/` 自动命中与 `L1 (MAE)` 指标契约回归测试
+#[test]
+fn probe_models_dir_fallback_and_l1_mae_contract() {
+    let tmp = std::env::temp_dir().join(format!("zx_adv_models_l1_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let empty_models = tmp.join("empty_models");
+    fs::create_dir_all(&empty_models).unwrap();
+
+    let cli = zx_cli_bin();
+
+    // (a) 显式指向空 ZX_MODELS_DIR：必须优雅回退至纯 Rust 兜底且不崩溃
+    let dev_empty = Command::new(&cli)
+        .arg("devices")
+        .env("ZX_MODELS_DIR", &empty_models)
+        .output()
+        .expect("run zx-cli devices with empty ZX_MODELS_DIR");
+    assert!(dev_empty.status.success());
+    let dev_json: serde_json::Value =
+        serde_json::from_slice(&dev_empty.stdout).expect("parse devices json");
+    assert!(
+        dev_json.get("active_matting_model").map(|v| v.is_null()).unwrap_or(true),
+        "empty ZX_MODELS_DIR must yield null active_matting_model: {dev_json}"
+    );
+    assert!(
+        dev_json.get("active_landmarks_model").map(|v| v.is_null()).unwrap_or(true),
+        "empty ZX_MODELS_DIR must yield null active_landmarks_model: {dev_json}"
+    );
+
+    let portrait_path = tmp.join("portrait.png");
+    make_portrait_img().save(&portrait_path).unwrap();
+    let out_info = tmp.join("fallback.info");
+    let gen_empty = Command::new(&cli)
+        .args([
+            "generate",
+            portrait_path.to_str().unwrap(),
+            "--preset",
+            "lean",
+            "--cpu-only",
+            "--max-layers",
+            "24",
+            "--out",
+            out_info.to_str().unwrap(),
+        ])
+        .env("ZX_MODELS_DIR", &empty_models)
+        .output()
+        .expect("run zx-cli generate with empty ZX_MODELS_DIR");
+    let gen_stdout = String::from_utf8_lossy(&gen_empty.stdout);
+    assert!(
+        gen_empty.status.success(),
+        "generate failed under empty ZX_MODELS_DIR: {}",
+        String::from_utf8_lossy(&gen_empty.stderr)
+    );
+    assert!(
+        gen_stdout.contains("none(纯Rust兜底)"),
+        "expected pure-Rust fallback marker in stdout: {gen_stdout}"
+    );
+    let doc = decode_v1_from_file(&out_info).unwrap();
+    verify_v1(&doc, true).unwrap();
+
+    // (b) 仓库 models/ 存在时，不设置 ZX_MODELS_DIR 应自动命中 DirectML ONNX 模型
+    let repo_models = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("models");
+    if repo_models.join("isnet_anime.onnx").is_file()
+        && repo_models.join("hrnet_anime_face.onnx").is_file()
+    {
+        let dev_auto = Command::new(&cli)
+            .arg("devices")
+            .env_remove("ZX_MODELS_DIR")
+            .output()
+            .expect("run zx-cli devices auto-resolve");
+        assert!(dev_auto.status.success());
+        let auto_json: serde_json::Value =
+            serde_json::from_slice(&dev_auto.stdout).expect("parse auto devices json");
+        let mat_str = auto_json
+            .get("active_matting_model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let lm_str = auto_json
+            .get("active_landmarks_model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        assert!(
+            mat_str.ends_with(".onnx") && lm_str.ends_with(".onnx"),
+            "auto-resolve must hit repo models/*.onnx: {auto_json}"
+        );
+    }
+
+    // (c) L1 (MAE) 全图与掩膜指标数值契约校验
+    let orig_rgba = make_portrait_img();
+    let rendered = render_rgba(&doc.paster_data, None, 1);
+    let small_a = RgbaImage::from_pixel(32, 32, Rgba([20, 40, 60, 255]));
+    let mut small_b = RgbaImage::from_pixel(32, 32, Rgba([20, 40, 60, 255]));
+    for y in 8..16 {
+        for x in 8..16 {
+            small_b.put_pixel(x, y, Rgba([50, 70, 90, 255]));
+        }
+    }
+    let mut mask = vec![0u8; 32 * 32];
+    for y in 8..16 {
+        for x in 8..16 {
+            mask[(y * 32 + x) as usize] = 255;
+        }
+    }
+    assert_eq!(compute_l1_mae(&small_a, &small_a), 0.0);
+    let full_l1 = compute_l1_mae(&small_a, &small_b);
+    let mask_l1 = compute_l1_mae_masked(&small_a, &small_b, &mask);
+    assert!((full_l1 - 30.0 / 16.0).abs() < 1e-6, "full_l1={full_l1}");
+    assert!((mask_l1 - 30.0).abs() < 1e-6, "mask_l1={mask_l1}");
+    assert!(compute_l1_mae(&orig_rgba, &rendered) >= 0.0);
+
+    let _ = fs::remove_dir_all(&tmp);
 }

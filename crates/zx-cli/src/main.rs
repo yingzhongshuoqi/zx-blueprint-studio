@@ -40,7 +40,7 @@ enum Commands {
         /// 输出 .info 文件路径
         #[arg(short, long)]
         out: PathBuf,
-        /// 档位：lean/fast (<=160) / artisan/standard (<=280..320) / master/ultra (<=400)
+        /// 档位：lean/fast (<=156) / artisan/balanced/standard (<=296) / master/ultra (<=396)
         #[arg(long, default_value = "artisan")]
         preset: String,
         /// 求解模式：smooth (实色平滑遮挡，默认) / carve (实色精细雕刻)
@@ -79,6 +79,12 @@ enum Commands {
         /// 启用色块内部柔和渐变
         #[arg(long)]
         soft_gradient: bool,
+        /// 显式开启同形叠色混色栈与同心软腮红升格（balanced/artisan 档可手动启用）
+        #[arg(long)]
+        tone_stack: bool,
+        /// 强制 100% 纯实色输出（Transparency = 100，优先级高于 tone_stack，master 档下也回退纯实色）
+        #[arg(long)]
+        solid_only: bool,
         /// 强制使用 Rayon CPU 多核回退（禁用 wgpu GPU）
         #[arg(long)]
         cpu_only: bool,
@@ -222,7 +228,7 @@ fn parse_preset(s: &str) -> QualityPreset {
     match s.to_ascii_lowercase().as_str() {
         "lean" | "fast" => QualityPreset::Lean,
         "master" | "ultra" => QualityPreset::Master,
-        "artisan" | "standard" => QualityPreset::Artisan,
+        "artisan" | "balanced" | "standard" => QualityPreset::Artisan,
         _ => QualityPreset::Artisan,
     }
 }
@@ -280,12 +286,101 @@ fn parse_color_slot(s: &str) -> ColorSlot {
     }
 }
 
-fn default_model_hub() -> ModelHub {
-    let dir = std::env::current_exe()
+fn dir_has_valid_onnx(dir: &std::path::Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if p.is_file()
+            && p.extension()
+                .map(|e| e.eq_ignore_ascii_case("onnx"))
+                .unwrap_or(false)
+        {
+            if let Ok(meta) = ent.metadata() {
+                if meta.len() > 100 * 1024 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn resolve_models_dir() -> PathBuf {
+    // 1. 若环境变量 ZX_MODELS_DIR 已设置且指向有效目录，优先使用
+    if let Ok(env_dir) = std::env::var("ZX_MODELS_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_dir() {
+                return p;
+            }
+        }
+    }
+
+    let exe_dir = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("models")))
-        .unwrap_or_else(|| PathBuf::from("models"));
-    ModelHub::new(dir)
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+
+    // 2. <exe_dir>/models（优先兼容绿色便携包旁放模型！若其中已有有效 .onnx 文件则直接使用）
+    if let Some(ref d) = exe_dir {
+        let cand = d.join("models");
+        if dir_has_valid_onnx(&cand) {
+            return cand;
+        }
+    }
+
+    // 3. <cwd>/models 及 <cwd> 向上最多 3 级父目录的 models/（若存在有效 .onnx 文件）
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut cur: Option<&std::path::Path> = Some(cwd.as_path());
+        for _ in 0..=3 {
+            if let Some(dir) = cur {
+                let cand = dir.join("models");
+                if dir_has_valid_onnx(&cand) {
+                    return cand;
+                }
+                cur = dir.parent();
+            } else {
+                break;
+            }
+        }
+    }
+
+    // 4. <exe_dir> 向上最多 4 级父目录的 models/（例如 target\release\zx-cli.exe -> 仓库根目录 models/）
+    if let Some(ref d) = exe_dir {
+        let mut cur: Option<&std::path::Path> = Some(d.as_path());
+        for _ in 0..=4 {
+            if let Some(dir) = cur {
+                let cand = dir.join("models");
+                if dir_has_valid_onnx(&cand) {
+                    return cand;
+                }
+                cur = dir.parent();
+            } else {
+                break;
+            }
+        }
+    }
+
+    // 5. 默认回退至 <exe_dir>/models（保持绿色便携行为）
+    exe_dir
+        .map(|d| d.join("models"))
+        .unwrap_or_else(|| PathBuf::from("models"))
+}
+
+fn model_name_or_none(p: &Option<PathBuf>) -> String {
+    p.as_ref()
+        .and_then(|path| path.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "none(纯Rust兜底)".to_string())
+}
+
+fn default_model_hub() -> ModelHub {
+    ModelHub::new(resolve_models_dir())
 }
 
 fn main() -> Result<()> {
@@ -296,10 +391,14 @@ fn main() -> Result<()> {
             let gpu_list = enumerate_gpu_devices();
             let dml = probe_directml_status();
             let game_dirs = discover_game_blueprint_dirs();
+            let hub = default_model_hub();
             let out = serde_json::json!({
                 "cpu_threads": rayon::current_num_threads(),
                 "wgpu_adapters": gpu_list,
                 "directml": dml,
+                "models_dir": hub.models_dir(),
+                "active_matting_model": hub.active_matting_model(),
+                "active_landmarks_model": hub.active_landmarks_model(),
                 "game_blueprint_dirs": game_dirs,
             });
             println!("{}", serde_json::to_string_pretty(&out)?);
@@ -345,6 +444,14 @@ fn main() -> Result<()> {
                 .to_rgba8();
             let tpl_kind = parse_template(&template);
             let hub = default_model_hub();
+            let matting_model = hub.active_matting_model();
+            let landmarks_model = hub.active_landmarks_model();
+            println!(
+                "[诛仙绘境] 模型目录: {} | 抠图模型={} | 五官模型={}",
+                hub.models_dir().display(),
+                model_name_or_none(&matting_model),
+                model_name_or_none(&landmarks_model),
+            );
             let opts = DraftOptions {
                 compose: ComposeConfig {
                     bg_mode: parse_bg_mode(&bg, tpl_kind),
@@ -358,8 +465,8 @@ fn main() -> Result<()> {
                 soft_gradient,
                 template_kind: tpl_kind,
                 template_cfg: TemplateConfig::default(),
-                onnx_matting_model: hub.active_matting_model(),
-                onnx_landmarks_model: hub.active_landmarks_model(),
+                onnx_matting_model: matting_model,
+                onnx_landmarks_model: landmarks_model,
             };
             let engine = ArtisanEngine::new(true);
             let draft = engine.compile_cel_draft(&img, &opts)?;
@@ -369,14 +476,20 @@ fn main() -> Result<()> {
                 }
             }
             draft.cel_preview_rgba.save(&out)?;
+            let face_source = draft
+                .face
+                .as_ref()
+                .map(|f| f.source.as_str())
+                .unwrap_or("none");
             println!(
-                "CelDraft 编译完成 ({:.2}s): regions={}, recipes={}, lineart={:?}, matting={}, face={}, out={}",
+                "CelDraft 编译完成 ({:.2}s): regions={}, recipes={}, lineart={:?}, matting={}, face={}, face_source={}, out={}",
                 t0.elapsed().as_secs_f32(),
                 draft.regions.len(),
                 draft.recipes.len(),
                 draft.lineart_style,
                 draft.matting_method,
                 draft.face.is_some(),
+                face_source,
                 out.display()
             );
         }
@@ -397,6 +510,8 @@ fn main() -> Result<()> {
             lineart,
             skin_glaze,
             soft_gradient,
+            tone_stack,
+            solid_only,
             cpu_only,
             recolor,
             out_dir,
@@ -411,12 +526,20 @@ fn main() -> Result<()> {
             let solver_mode = parse_solver_mode(&mode);
             let die_cut_border = parse_die_cut(&die_cut);
             let hub = default_model_hub();
+            let matting_model = hub.active_matting_model();
+            let landmarks_model = hub.active_landmarks_model();
 
             let engine = ArtisanEngine::new(cpu_only);
             let gpu_info = engine.gpu_info().clone();
             println!(
                 "[诛仙绘境] 加速引擎: {} ({}) | mode={:?} die_cut={:?} outline={:.1}px preset={:?} template={:?}",
                 gpu_info.backend, gpu_info.name, solver_mode, die_cut_border, outline_width, preset_enum, tpl_kind
+            );
+            println!(
+                "[诛仙绘境] 模型目录: {} | 抠图模型={} | 五官模型={}",
+                hub.models_dir().display(),
+                model_name_or_none(&matting_model),
+                model_name_or_none(&landmarks_model),
             );
 
             let draft_opts = DraftOptions {
@@ -435,10 +558,22 @@ fn main() -> Result<()> {
                     right_margin: right_margin.clamp(0.0, 0.40),
                     ..Default::default()
                 },
-                onnx_matting_model: hub.active_matting_model(),
-                onnx_landmarks_model: hub.active_landmarks_model(),
+                onnx_matting_model: matting_model,
+                onnx_landmarks_model: landmarks_model,
             };
             let draft = engine.compile_cel_draft(&img, &draft_opts)?;
+            let face_source = draft
+                .face
+                .as_ref()
+                .map(|f| f.source.as_str())
+                .unwrap_or("none");
+            println!(
+                "[诛仙绘境] Stage1 色稿完成: regions={}, matting_method={}, face={}, face_source={}",
+                draft.regions.len(),
+                draft.matting_method,
+                draft.face.is_some(),
+                face_source,
+            );
 
             let name = input
                 .file_stem()
@@ -459,6 +594,9 @@ fn main() -> Result<()> {
                 skin_pink_alpha: skin_glaze.clamp(0, 35),
                 project_name: name,
                 sdf_rounds_override: None,
+                tone_stack: if tone_stack { Some(true) } else { None },
+                solid_only,
+                ..Default::default()
             };
 
             let mut project = engine.generate_blueprint(&draft, &solve_opts, |p| {

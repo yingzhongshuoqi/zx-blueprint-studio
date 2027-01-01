@@ -19,7 +19,7 @@
           </svg>
         </div>
         <span class="brand-name">诛仙绘境</span>
-        <span class="brand-sub">ZX Blueprint Studio 1.0</span>
+        <span class="brand-sub">ZX Blueprint Studio 1.1.0</span>
       </div>
 
       <!-- Studio Workspace Modes -->
@@ -143,15 +143,26 @@
               </div>
 
               <div class="row-between" style="margin-top:2px;">
-                <span style="font-size:11.5px; color:var(--text-2);">可选肤色罩色（默认 0 纯实色）</span>
+                <span style="font-size:11.5px; color:var(--text-2);">可选肤色罩色（0..35，默认 0 纯实色）</span>
                 <span style="font-family:var(--font-mono); color:var(--gold-bright); font-size:11.5px;" id="lblGlaze">0% (纯实色)</span>
               </div>
-              <input type="range" id="rngGlaze" min="0" max="45" step="1" value="0" />
+              <input type="range" id="rngGlaze" min="0" max="35" step="1" value="0" />
 
               <div class="row-between">
                 <span style="font-size:11.5px; color:var(--text-2);">柔和渐变光影（仅色块内低频）</span>
                 <label class="switch">
                   <input type="checkbox" id="chkSoftGrad" />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+
+              <div class="row-between">
+                <div>
+                  <span style="font-size:11.5px; color:var(--text-2);">同形叠色柔肤增强（推荐高精档）</span>
+                  <div style="font-size:10px; color:var(--text-3);" id="lblToneStackHint">当前：100% 纯实色输出（高精档默认开启）</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="chkToneStack" />
                   <span class="switch-track"></span>
                 </label>
               </div>

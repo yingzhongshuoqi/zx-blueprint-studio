@@ -104,29 +104,60 @@ pub fn audit_blueprint(stickers: &[Sticker], rendered_rgba: Option<&RgbaImage>) 
 
     // 3. 美学与纯实色遮挡纯净度体检（星形污染 / 低透明碎斑 / 非预期半透明层 / 非标准色板）
     let star_count = stickers.iter().filter(|s| s.shape_id == SHAPE_STAR).count();
-    let tiny_faint_count = stickers
-        .iter()
-        .filter(|s| s.area() <= 220.0 && s.transparency <= 22)
-        .count();
+    let cls = classify_translucent_structures(stickers);
     let unknown_palette_count = stickers
         .iter()
         .filter(|s| !PALETTE_IDS.contains(&s.paster_id))
         .count();
 
-    let translucent_layers: Vec<&Sticker> = stickers.iter().filter(|s| s.transparency < 100).collect();
-    let translucent_count = translucent_layers.len();
-    // 合法 --skin-glaze 特例：至多 1 层合规肤色罩层（1..=45 透明度、非微碎斑、肤色系/椭矩）
-    let has_single_legal_skin_glaze = translucent_count == 1 && {
-        let g = translucent_layers[0];
+    let mut stack_top_count = 0usize;
+    let mut blush_count = 0usize;
+    let mut remaining_translucent: Vec<&Sticker> = Vec::new();
+    for (i, s) in stickers.iter().enumerate() {
+        if s.transparency < 100 {
+            if cls.is_stack_top[i] {
+                stack_top_count += 1;
+            } else if cls.is_blush[i] {
+                blush_count += 1;
+            } else {
+                remaining_translucent.push(s);
+            }
+        }
+    }
+
+    // 合法 --skin-glaze 特例：至多 1 层合规独立肤色罩层（1..=45 透明度、非微碎斑、肤色系/椭矩）
+    let has_single_legal_skin_glaze = remaining_translucent.len() == 1 && {
+        let g = remaining_translucent[0];
         g.area() >= 800.0
             && (1..=45).contains(&g.transparency)
             && matches!(g.paster_id, 354530 | 364336 | 364341)
             && matches!(g.shape_id, SHAPE_ELLIPSE | SHAPE_RECT)
     };
+    let skin_glaze_idx = if has_single_legal_skin_glaze {
+        stickers
+            .iter()
+            .position(|s| std::ptr::eq(s, remaining_translucent[0]))
+    } else {
+        None
+    };
+
+    // 仅惩罚不属于合法同形混色栈、合规同心软腮红或合法单层肤色罩层的无序半透明碎斑
+    let tiny_faint_count = stickers
+        .iter()
+        .enumerate()
+        .filter(|(i, s)| {
+            !cls.is_stack_top[*i]
+                && !cls.is_blush[*i]
+                && skin_glaze_idx != Some(*i)
+                && s.area() <= 220.0
+                && s.transparency <= 22
+        })
+        .count();
+
     let unexpected_translucent_count = if has_single_legal_skin_glaze {
         0
     } else {
-        translucent_count
+        remaining_translucent.len()
     };
     let unexpected_translucent_pct = if n > 0 {
         unexpected_translucent_count as f64 * 100.0 / n as f64
@@ -163,10 +194,30 @@ pub fn audit_blueprint(stickers: &[Sticker], rendered_rgba: Option<&RgbaImage>) 
             detail: "建议点击「一键瘦身提纯」清理多余微弱噪点，画面会更干净利落。".into(),
         }
     } else {
-        let solid_note = if has_single_legal_skin_glaze {
-            "纯实色遮挡 + 合规肤色微调层"
+        let solid_note = if stack_top_count == 0 && blush_count == 0 {
+            if has_single_legal_skin_glaze {
+                "纯实色遮挡 + 合规肤色微调层".to_string()
+            } else {
+                "100% 纯实色遮挡".to_string()
+            }
         } else {
-            "100% 纯实色遮挡"
+            let mut parts = vec!["纯实色主体".to_string()];
+            if stack_top_count > 0 {
+                parts.push(format!(
+                    "合规同形混色栈 {stack_top_count} 层（{} 组）",
+                    cls.stack_group_count
+                ));
+            }
+            if blush_count > 0 {
+                parts.push(format!(
+                    "同心软腮红 {blush_count} 层（{} 组）",
+                    cls.blush_group_count
+                ));
+            }
+            if has_single_legal_skin_glaze {
+                parts.push("合规肤色微调层".to_string());
+            }
+            parts.join(" + ")
         };
         AuditItem {
             key: "aesthetic_purity".into(),
@@ -227,6 +278,163 @@ pub fn audit_blueprint(stickers: &[Sticker], rendered_rgba: Option<&RgbaImage>) 
         star_count,
         unknown_palette_count,
         items,
+    }
+}
+
+/// 合法半透明结构分类结果：同形叠色混色栈 (`SameShapeColorStack`) 与同心缩圈软腮红 (`ConcentricSoftBlush`)。
+#[derive(Debug, Clone)]
+pub(crate) struct TranslucentStructureClassification {
+    pub is_stack_base: Vec<bool>,
+    pub is_stack_top: Vec<bool>,
+    pub stack_base_of: Vec<Option<usize>>,
+    pub is_blush: Vec<bool>,
+    pub stack_group_count: usize,
+    pub blush_group_count: usize,
+}
+
+#[inline]
+pub(crate) fn same_shape_geometry(a: &Sticker, b: &Sticker) -> bool {
+    if a.shape_id != b.shape_id {
+        return false;
+    }
+    let (ax, ay) = a.center();
+    let (bx, by) = b.center();
+    if (ax - bx).abs() > 0.05
+        || (ay - by).abs() > 0.05
+        || (a.size_x - b.size_x).abs() > 0.05
+        || (a.size_y - b.size_y).abs() > 0.05
+    {
+        return false;
+    }
+    let d = (a.rotation - b.rotation).rem_euclid(360);
+    let rot_diff = d.min(360 - d) as f64;
+    rot_diff <= 0.05
+}
+
+#[inline]
+fn rotated_aabb(s: &Sticker) -> (f64, f64, f64, f64) {
+    let (cx, cy) = s.center();
+    let rad = (s.rotation as f64).to_radians();
+    let c = rad.cos().abs();
+    let sn = rad.sin().abs();
+    let hw = 0.5 * (c * s.size_x + sn * s.size_y);
+    let hh = 0.5 * (sn * s.size_x + c * s.size_y);
+    (cx - hw, cy - hh, cx + hw, cy + hh)
+}
+
+#[inline]
+fn rotated_bboxes_overlap(a: &Sticker, b: &Sticker) -> bool {
+    let (ax0, ay0, ax1, ay1) = rotated_aabb(a);
+    let (bx0, by0, bx1, by1) = rotated_aabb(b);
+    ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1
+}
+
+/// 精准识别蓝图中的 2~3 层同形叠色混色栈 (`SameShapeColorStack`) 与同心缩圈软腮红 (`ConcentricSoftBlush`)。
+pub(crate) fn classify_translucent_structures(
+    stickers: &[Sticker],
+) -> TranslucentStructureClassification {
+    let n = stickers.len();
+    let mut is_stack_base = vec![false; n];
+    let mut is_stack_top = vec![false; n];
+    let mut stack_base_of = vec![None; n];
+    let mut stack_top_counts = vec![0usize; n];
+    let mut is_blush = vec![false; n];
+
+    // 1. 识别 2~3 层同形叠色混色栈（底层 tr == 100 + 1~2 个顶层 tr in 1..=99，中间无不同几何重叠遮挡层）
+    for j in 0..n {
+        let sj = &stickers[j];
+        if !(1..=99).contains(&sj.transparency) {
+            continue;
+        }
+        let mut i = j;
+        while i > 0 {
+            i -= 1;
+            let si = &stickers[i];
+            if !same_shape_geometry(si, sj) {
+                continue;
+            }
+            if si.transparency == 100 {
+                // 允许 2 层 (100 + top) 或 3 层 (100 + top1 + top2)
+                if stack_top_counts[i] < 2 {
+                    let blocked = ((i + 1)..j).any(|m| {
+                        let sm = &stickers[m];
+                        !same_shape_geometry(si, sm) && rotated_bboxes_overlap(si, sm)
+                    });
+                    if !blocked {
+                        is_stack_base[i] = true;
+                        is_stack_top[j] = true;
+                        stack_base_of[j] = Some(i);
+                        stack_top_counts[i] += 1;
+                    }
+                }
+                break;
+            } else if !is_stack_top[i] {
+                // 前方存在未配对的同形半透明层，不再越过它向上溯源
+                break;
+            }
+        }
+    }
+
+    let stack_group_count = is_stack_base.iter().filter(|&&b| b).count();
+
+    // 2. 识别同心缩圈软腮红（0 樱粉 / 1 玫红椭圆、tr in 4..=25、中心距 <= 2.0px、面积逐层递减、同侧 2..=8 层）
+    let mut blush_seqs: Vec<Vec<usize>> = Vec::new();
+    for i in 0..n {
+        if is_stack_top[i] {
+            continue;
+        }
+        let s = &stickers[i];
+        if s.shape_id != SHAPE_ELLIPSE
+            || !matches!(s.paster_id, 354530 | 364325)
+            || !(4..=25).contains(&s.transparency)
+        {
+            continue;
+        }
+        let (cx, cy) = s.center();
+        let area = s.area();
+
+        let mut best_seq: Option<(usize, f64)> = None;
+        for (si, seq) in blush_seqs.iter().enumerate() {
+            let last_idx = *seq.last().unwrap();
+            let last = &stickers[last_idx];
+            let (lx, ly) = last.center();
+            let dist = (cx - lx).hypot(cy - ly);
+            if dist <= 2.0 && area < last.area() - 1e-3 {
+                let occluded_between = ((last_idx + 1)..i).any(|m| {
+                    stickers[m].transparency >= 100 && rotated_bboxes_overlap(&stickers[m], s)
+                });
+                if !occluded_between
+                    && best_seq.map(|(_, bd)| dist < bd).unwrap_or(true)
+                {
+                    best_seq = Some((si, dist));
+                }
+            }
+        }
+
+        if let Some((si, _)) = best_seq {
+            blush_seqs[si].push(i);
+        } else {
+            blush_seqs.push(vec![i]);
+        }
+    }
+
+    let mut blush_group_count = 0usize;
+    for seq in blush_seqs {
+        if (2..=8).contains(&seq.len()) {
+            blush_group_count += 1;
+            for idx in seq {
+                is_blush[idx] = true;
+            }
+        }
+    }
+
+    TranslucentStructureClassification {
+        is_stack_base,
+        is_stack_top,
+        stack_base_of,
+        is_blush,
+        stack_group_count,
+        blush_group_count,
     }
 }
 
@@ -833,5 +1041,94 @@ mod tests {
             "tiny coverage must score < 20.0, got {}",
             m_tiny.human_craft_score
         );
+    }
+
+    #[test]
+    fn test_audit_same_shape_color_stack_2_and_3_layers_pass() {
+        let stickers = vec![
+            // 背景底色
+            Sticker::new_centered(SHAPE_RECT, 364341, 640.0, 480.0, 1280.0, 960.0, 0, 100),
+            // 2 层同形混色栈：象牙白(100) + 樱粉(30)
+            Sticker::new_centered(SHAPE_ELLIPSE, 364341, 400.0, 420.0, 160.0, 200.0, 15, 100),
+            Sticker::new_centered(SHAPE_ELLIPSE, 354530, 400.02, 419.98, 160.01, 200.0, 15, 30),
+            // 3 层同形混色栈（含小微件 12x12，验证不触发 tiny_faint）：象牙白(100) + 米黄(21) + 樱粉(22)
+            Sticker::new_centered(SHAPE_ELLIPSE, 364341, 700.0, 300.0, 12.0, 12.0, 345, 100),
+            Sticker::new_centered(SHAPE_ELLIPSE, 364336, 700.0, 300.0, 12.0, 12.0, 345, 21),
+            Sticker::new_centered(SHAPE_ELLIPSE, 354530, 700.03, 299.97, 12.02, 12.0, 345, 22),
+        ];
+        let rep = audit_blueprint(&stickers, None);
+        assert!(rep.ready_to_export);
+        let purity = rep.items.iter().find(|it| it.key == "aesthetic_purity").unwrap();
+        assert_eq!(purity.status, AuditStatus::Pass, "summary={}", purity.summary);
+        assert!(purity.summary.contains("合规同形混色栈 3 层"));
+        assert!(purity.summary.contains("微弱碎斑 0 处"));
+    }
+
+    #[test]
+    fn test_audit_concentric_soft_blush_pass() {
+        let mut stickers = vec![
+            Sticker::new_centered(SHAPE_RECT, 364341, 640.0, 480.0, 1280.0, 960.0, 0, 100),
+        ];
+        // 左脸颊 5 层同心缩圈软腮红（含最小圈 <= 220 area & tr <= 22，不应被误判碎斑）
+        for (k, (w, h, tr)) in [
+            (84.0, 78.0, 12),
+            (66.0, 60.0, 11),
+            (50.0, 46.0, 10),
+            (32.0, 28.0, 9),
+            (14.0, 14.0, 8),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pid = if k == 4 { 364325 } else { 354530 };
+            stickers.push(Sticker::new_centered(
+                SHAPE_ELLIPSE,
+                pid,
+                420.0 + (k as f64) * 0.3,
+                490.0 - (k as f64) * 0.2,
+                w,
+                h,
+                0,
+                tr,
+            ));
+        }
+        // 右脸颊 3 层同心缩圈软腮红
+        for (w, h, tr) in [(80.0, 72.0, 14), (56.0, 50.0, 11), (34.0, 30.0, 7)] {
+            stickers.push(Sticker::new_centered(
+                SHAPE_ELLIPSE,
+                354530,
+                620.0,
+                490.0,
+                w,
+                h,
+                0,
+                tr,
+            ));
+        }
+
+        let rep = audit_blueprint(&stickers, None);
+        assert!(rep.ready_to_export);
+        let purity = rep.items.iter().find(|it| it.key == "aesthetic_purity").unwrap();
+        assert_eq!(purity.status, AuditStatus::Pass, "summary={}", purity.summary);
+        assert!(purity.summary.contains("同心软腮红 8 层"));
+        assert!(purity.summary.contains("微弱碎斑 0 处"));
+    }
+
+    #[test]
+    fn test_audit_unordered_translucent_clutter_still_warns() {
+        let stickers = vec![
+            Sticker::new_centered(SHAPE_RECT, 364341, 640.0, 480.0, 1280.0, 960.0, 0, 100),
+            // 非同心递增/漂移且色号不在樱粉/玫红之列的小块半透明碎斑
+            Sticker::new_centered(SHAPE_ELLIPSE, 364330, 300.0, 300.0, 12.0, 12.0, 0, 15),
+            // 漂移中心 > 2.0px 的低透明樱粉小块，不能伪装成同心腮红
+            Sticker::new_centered(SHAPE_ELLIPSE, 354530, 500.0, 400.0, 14.0, 14.0, 0, 12),
+            Sticker::new_centered(SHAPE_ELLIPSE, 354530, 512.0, 400.0, 12.0, 12.0, 0, 10),
+        ];
+        let rep = audit_blueprint(&stickers, None);
+        assert!(rep.ready_to_export);
+        let purity = rep.items.iter().find(|it| it.key == "aesthetic_purity").unwrap();
+        assert_eq!(purity.status, AuditStatus::Warn);
+        assert!(purity.summary.contains("3 张非预期半透明层"));
+        assert!(purity.summary.contains("微弱碎斑 3 处"));
     }
 }
